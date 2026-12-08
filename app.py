@@ -64,8 +64,8 @@ def show_result(r, threshold: float) -> None:
     st.caption(f"{r.latency_s:.2f} s · {r.llm_calls} LLM calls · stages: "
                + ", ".join(f"{k} {v:.2f}s" for k, v in r.timings.items()))
 
-    if r.corrected:
-        with st.expander("Draft answer before correction"):
+    if r.repaired:
+        with st.expander("Hallucination detected: draft answer before repair"):
             st.markdown(r.draft_answer)
     claims = r.verification.get("claims", [])
     if claims:
@@ -139,6 +139,76 @@ def page_kb(settings, config_path: str) -> None:
         st.success(f"Indexed {info['documents']} documents into {info['chunks']} chunks.")
 
 
+STUDIES = {
+    "RQ1 – claims (verification accuracy)": {
+        "dir": "rq1", "sheet": "claims_to_label.csv", "id": "claim_id", "column": "human_label",
+        "options": ["supported", "unsupported", "contradicted", "unclear"],
+        "help": "Judge the CLAIM only against the numbered passages. supported = the passages state it or it "
+                "follows directly; contradicted = the passages say something incompatible; unsupported = the "
+                "passages do not contain enough information (even if it may be true in general).",
+    },
+    "RQ3 – answers (correctness)": {
+        "dir": "rq3", "sheet": "answers_to_label.csv", "id": "item_id", "column": "human_correctness",
+        "options": ["correct", "partially_correct", "incorrect"],
+        "help": "Compare the SYSTEM ANSWER with the official reference answer and evidence. correct = contains the "
+                "key facts and nothing contradicting them; partially_correct = some key facts missing or garbled; "
+                "incorrect = wrong, contradicts the reference, or answers an unanswerable question.",
+    },
+}
+
+
+def page_annotate(settings) -> None:
+    import re as _re
+
+    study_name = st.radio("Study", list(STUDIES), horizontal=True)
+    study = STUDIES[study_name]
+    folder = settings.path("results_dir") / study["dir"]
+    template = folder / study["sheet"]
+    if not template.exists():
+        st.info(f"Nothing to label yet. Run `python -m harag {study['dir']}-export` after `evaluate`.")
+        return
+    annotator = st.text_input("Annotator name (each annotator gets their own file)", value="")
+    if not annotator.strip():
+        return
+    safe = _re.sub(r"[^A-Za-z0-9_-]+", "_", annotator.strip())
+    path = folder / f"labels_{safe}.csv"
+    if not path.exists():
+        pd.read_csv(template, dtype=str).fillna("").to_csv(path, index=False)
+    df = pd.read_csv(path, dtype=str).fillna("")
+    col, idc = study["column"], study["id"]
+    done = (df[col] != "").sum()
+    st.progress(done / len(df), text=f"{done} of {len(df)} labelled · saved to {path.name}")
+    st.caption(study["help"])
+    todo = df.index[df[col] == ""].tolist()
+    pos = st.number_input("Item", 1, len(df), (todo[0] + 1) if todo else 1) - 1
+    row = df.loc[pos]
+    st.markdown(f"**Question:** {row['question']}")
+    if study["dir"] == "rq1":
+        st.markdown(f"**Claim to judge:** {row['claim']}")
+        with st.expander("Full answer the claim comes from"):
+            st.write(row["answer"])
+        st.text_area("Retrieved passages", row["context"], height=320, disabled=True)
+    else:
+        st.markdown(f"**Reference answer (official documentation):** {row['reference_answer']}")
+        if row.get("official_evidence"):
+            st.markdown(row["official_evidence"])
+        st.markdown(f"**System answer:** {row['system_answer']}")
+    current = row[col] if row[col] in study["options"] else None
+    with st.form(f"label_{pos}"):
+        label = st.radio("Label", study["options"], index=study["options"].index(current) if current else None,
+                         horizontal=True)
+        notes = st.text_input("Notes (optional)", value=row.get("notes", ""))
+        if st.form_submit_button("Save and next", type="primary"):
+            if label is None:
+                st.warning("Choose a label first.")
+            else:
+                df.loc[pos, col] = label  # "unclear" is kept in the file and excluded from the analysis
+                df.loc[pos, "notes"] = notes
+                df.to_csv(path, index=False)
+                st.rerun()
+    st.caption(f"When finished: `python -m harag {study['dir']}-eval {path.relative_to(settings.root)}`")
+
+
 def main() -> None:
     st.set_page_config(page_title="Hallucination-aware RAG", page_icon="🔎", layout="wide")
     config_path = _config_path()
@@ -165,11 +235,13 @@ def main() -> None:
                    + ", ".join(f"{k[0].upper()}={v:.2f}" for k, v in rag.scorer.weights.items()))
         st.caption(f"Source: {Path(rag.scorer.source).name}")
 
-    tab_ask, tab_results, tab_kb = st.tabs(["Ask", "Evaluation results", "Knowledge base"])
+    tab_ask, tab_results, tab_annotate, tab_kb = st.tabs(["Ask", "Evaluation results", "Annotate", "Knowledge base"])
     with tab_ask:
         page_ask(rag, settings)
     with tab_results:
         page_results(settings)
+    with tab_annotate:
+        page_annotate(settings)
     with tab_kb:
         page_kb(settings, config_path)
 

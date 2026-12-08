@@ -212,12 +212,15 @@ class DemoLLM(BaseLLM):
                 score = lexical_support(claim, meta["contexts"])
                 verdicts.append({"id": i, "label": "supported" if score >= 0.6 else "unsupported", "evidence": ""})
             return json.dumps({"verdicts": verdicts})
-        if task == "correct":
+        if task == "repair":
             bad = {strip_citations(c).lower() for c in meta["unsupported"]}
             kept = [s for s in split_sentences(meta["answer"]) if strip_citations(s).lower() not in bad]
             return " ".join(kept) if kept else ABSTAIN_TOKEN
         if task == "relevancy_questions":
-            return json.dumps({"questions": []})
+            # on-topic answers "regenerate" the question; off-topic ones produce an unrelated question
+            # a crude "question" per answer sentence: on-topic answers resemble the original question
+            sents = split_sentences(strip_citations(meta["answer"]))[:3]
+            return json.dumps({"questions": [f"What does GitHub say about: {x}?" for x in sents]})
         return ABSTAIN_TOKEN
 
     def _generate(self, question: str, contexts: list[str]) -> str:

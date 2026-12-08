@@ -8,4 +8,6 @@ python -m harag --config $CFG ingest
 python -m harag --config $CFG ask "What is the hotel limit per night in London?" --compare
 python -m harag --config $CFG calibrate
 python -m harag --config $CFG evaluate
+python -m harag --config $CFG rq1-export
+python -m harag --config $CFG rq3-export
 echo "Report: results_offline/test/report.md"

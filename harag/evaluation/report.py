@@ -34,10 +34,11 @@ def per_question_table(rows_by_config: dict[str, list[dict]]) -> pd.DataFrame:
             recs.append({
                 "config": cfg, "question_id": r["question_id"], "type": r["type"], "answerable": r["answerable"],
                 "question": r["question"], "decision": r["decision"], "answered": r["answered"],
-                "model_abstained": r["model_abstained"], "corrected": r["corrected"],
+                "model_abstained": r["model_abstained"], "hallucination_detected": r["hallucination_detected"], "repaired": r["repaired"],
                 "final_answer": r["final_answer"], "pre_gate_answer": r["pre_gate_answer"],
                 "reference": r.get("reference"),
                 "R_retrieval": r["signals"]["retrieval"], "S_similarity": r["signals"]["similarity"],
+                "AR_relevancy_runtime": r["signals"].get("relevancy"),
                 "F_faithfulness_runtime": r["signals"]["faithfulness"], "C_confidence": r["signals"]["confidence"],
                 "judge_hallucinated": j.get("hallucinated"), "judge_faithfulness": j.get("faithfulness"),
                 "judge_relevancy": j.get("relevancy"), "judge_correctness": j.get("correctness"),
@@ -130,11 +131,11 @@ def plot_reliability(rows: list[dict], cfg: str, out: Path) -> None:
 
 
 def plot_signal_auroc(summary: dict, cfg: str, out: Path) -> None:
-    keys = [("retrieval", "R retrieval"), ("similarity", "S similarity"),
-            ("faithfulness", "F faithfulness"), ("confidence", "C combined")]
+    keys = [("retrieval", "R retrieval"), ("similarity", "S similarity"), ("faithfulness", "F faithfulness"),
+            ("relevancy", "AR answer relevancy"), ("confidence", "C combined")]
     vals = [summary[cfg].get(f"auroc_{k}") or 0 for k, _ in keys]
     fig, ax = plt.subplots(figsize=(5.2, 3.4))
-    bars = ax.barh([l for _, l in keys], vals, color=["#9bb7d4", "#9bb7d4", "#9bb7d4", COLORS.get(cfg, "#333")])
+    bars = ax.barh([l for _, l in keys], vals, color=["#9bb7d4"] * (len(keys) - 1) + [COLORS.get(cfg, "#333")])
     ax.axvline(0.5, ls="--", color="#bbb", lw=1)
     ax.text(0.505, -0.6, "chance", fontsize=7, color="#888")
     for b, v in zip(bars, vals):
@@ -212,7 +213,10 @@ def _model_label(cfg: dict) -> str:
 
 
 def _markdown(summary, comparisons, settings, calibration, scorer_desc, judge_name, split) -> str:
-    lines = [f"# Evaluation report ({split} split)", ""]
+    lines = [f"# RQ2 – Baseline vs hallucination-aware RAG ({split} split)", "",
+             "Faithfulness, answer relevance, hallucination rate and answer coverage of the four configurations "
+             "on the same questions. Hallucination labels and RAGAS-style metrics come from the LLM judge; "
+             "validate the judge with the human labels of RQ1/RQ3.", ""]
     if settings["llm"].get("provider") == "demo":
         lines += ["> **Offline smoke-test run** (demo LLM, TF-IDF, lexical judge). These numbers only show that the",
                   "> pipeline works. Do not report them; rerun with `config.yaml` and real models.", ""]
@@ -240,7 +244,8 @@ def _markdown(summary, comparisons, settings, calibration, scorer_desc, judge_na
         ("Coverage (answerable) ↑", "coverage", True, 3),
         ("Abstains on unanswerable ↑", "unanswerable_abstention", True, 3),
         ("Answers flagged low-confidence", "flagged_share", True, 3),
-        ("Answers corrected", "corrected_share", True, 3),
+        ("Drafts with a detected hallucination", "detected_share", True, 3),
+        ("Answers repaired", "repaired_share", True, 3),
         ("AUROC of C ↑", "auroc_confidence", False, 3),
         ("ECE of C ↓", "ece_confidence", False, 3),
         ("Retrieval hit rate", "retrieval_hit_rate", True, 3),
@@ -266,7 +271,7 @@ def _markdown(summary, comparisons, settings, calibration, scorer_desc, judge_na
     sig = "A" if "A" in summary else next(iter(summary))
     lines += ["", f"## Which signal predicts hallucination (AUROC, config {sig})", "",
               "| Signal | AUROC |", "| --- | --- |"]
-    for k in ("retrieval", "similarity", "faithfulness", "confidence"):
+    for k in ("retrieval", "similarity", "faithfulness", "relevancy", "confidence"):
         lines.append(f"| {k} | {_fmt(summary[sig].get('auroc_' + k))} |")
     if calibration:
         lines += ["", "## Calibration (fitted on the calibration split)", "",

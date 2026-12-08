@@ -49,13 +49,13 @@ Claims:
 
 Return the JSON object with one verdict per claim id."""
 
-# ------------------------------------------------------------------ correction (hallucination mitigation)
+# ------------------------------------------------------------------ repair (hallucination mitigation)
 
-CORRECT_SYSTEM = f"""You revise a draft answer so that it contains only information supported by the context passages.
+REPAIR_SYSTEM = f"""You revise a draft answer so that it contains only information supported by the context passages.
 Remove or fix every claim listed as unsupported. Keep supported content and its citation numbers [n].
 Do not add new facts. If nothing supported remains that answers the question, reply with exactly: {ABSTAIN_TOKEN}"""
 
-CORRECT_USER = """Context passages:
+REPAIR_USER = """Context passages:
 {context}
 
 Question: {question}

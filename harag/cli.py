@@ -4,10 +4,12 @@
     python -m harag check                        test the connection to the LLMs and models
     python -m harag ask "question" [-c D] [--compare]
     python -m harag calibrate                    fit confidence weights + threshold on the calib split
-    python -m harag evaluate                     run configs A-D on the test split and write the report
-    python -m harag annotate-export              sample answers for blind human labelling
-    python -m harag kappa SAMPLE KEY             agreement between human labels and the judge
-    python -m harag ragas -c A                   optional cross-check with the RAGAS library
+    python -m harag evaluate                     RQ2: run configs A-D on the test split and write the report
+    python -m harag rq1-export                   RQ1: export every claim for blind human labelling
+    python -m harag rq1-eval LABELS.csv          RQ1: verifier accuracy against the human claim labels
+    python -m harag rq3-export                   RQ3: export answers for blind human correctness labelling
+    python -m harag rq3-eval LABELS.csv          RQ3: confidence score vs human-judged correctness
+    python -m harag ragas -c A                   optional: official RAGAS library scores for saved runs
 
 Use --config config.offline.yaml for the offline smoke-test profile.
 """
@@ -87,11 +89,11 @@ def _print_result(r) -> None:
     _p(f"\n=== {CONFIGS[r.config]['label']} ===")
     badge = {"answer": "ANSWER", "flag": "ANSWER (low confidence)", "abstain": "ABSTAINED"}[r.decision]
     _p(f"{badge}   C={r.signals['confidence']:.2f}  [R={r.signals['retrieval']:.2f} "
-       f"S={r.signals['similarity']:.2f} F={r.signals['faithfulness']:.2f}]   "
+       f"S={r.signals['similarity']:.2f} F={r.signals['faithfulness']:.2f} AR={r.signals['relevancy']:.2f}]   "
        f"{r.latency_s:.2f}s, {r.llm_calls} LLM calls")
     _p(wrap(r.final_answer))
-    if r.corrected:
-        _p("  (draft was corrected; original draft:)")
+    if r.repaired:
+        _p("  (hallucination detected: the draft was repaired; original draft:)")
         _p(wrap(r.draft_answer))
     for c in r.verification.get("claims", []):
         mark = {"supported": "✓", "unsupported": "?", "contradicted": "✗"}.get(c["label"], "?")
@@ -172,22 +174,97 @@ def cmd_evaluate(settings, args) -> None:
     _p(f"\nReport: {out_dir / 'report.md'}\nFigures: {out_dir / 'figures'}")
 
 
-def cmd_annotate_export(settings, args) -> None:
-    from .evaluation.annotation import export_sample
-
-    run_dir = settings.path("results_dir") / args.split / "runs"
-    files = [run_dir / f"{c}.jsonl" for c in args.configs if (run_dir / f"{c}.jsonl").exists()]
-    if not files:
-        raise SystemExit(f"No runs in {run_dir}; run evaluate first.")
-    blind, key = export_sample(files, settings.path("results_dir") / "annotation", args.n, settings.get("seed", 42))
-    _p(f"Blind sample for annotators: {blind}\nJudge labels (do not show annotators): {key}")
-    _p("Fill human_hallucinated with 1/0, then: python -m harag kappa <sample.csv> <key.csv>")
+def _study_dir(settings, name: str) -> Path:
+    return settings.path("results_dir") / name
 
 
-def cmd_kappa(settings, args) -> None:
-    from .evaluation.annotation import agreement
+def _verifiers(settings, names: list[str]) -> dict:
+    from .llm import build_llm
+    from .verifier import LexicalVerifier, LLMVerifier, NLIVerifier
 
-    _p(json.dumps(agreement(Path(args.sample), Path(args.key), Path(args.second) if args.second else None), indent=2))
+    cache = settings.path("cache_path")
+    out = {}
+    for name in names:
+        try:
+            if name == "nli":
+                v = settings["verification"]
+                out[name] = NLIVerifier(v["nli_model"], float(v.get("support_threshold", 0.5)))
+            elif name == "llm-generator":
+                out[name] = LLMVerifier(build_llm(settings["llm"], cache, settings.get("seed", 42)))
+            elif name == "llm-judge":
+                out[name] = LLMVerifier(build_llm(settings["judge"], cache, settings.get("seed", 42)))
+            elif name == "lexical":
+                out[name] = LexicalVerifier()
+            else:
+                raise SystemExit(f"Unknown verifier {name}; use nli, llm-generator, llm-judge or lexical")
+        except ImportError as exc:
+            _p(f"  skipping verifier {name}: {exc}")
+    return out
+
+
+def cmd_rq1_export(settings, args) -> None:
+    from .evaluation.claims_study import export_claims
+
+    sheet, manifest = export_claims(settings.path("results_dir") / args.split / "runs", _study_dir(settings, "rq1"),
+                                    args.n, settings.get("seed", 42))
+    n = sum(1 for _ in manifest.open(encoding="utf-8"))
+    _p(f"Exported {n} claims for labelling: {sheet}")
+    _p("Each annotator works on their own copy (or in the app's Annotate tab) and fills human_label with")
+    _p("supported / unsupported / contradicted (unclear or empty = excluded). Then: python -m harag rq1-eval <copy.csv>")
+
+
+def cmd_rq1_eval(settings, args) -> None:
+    from .evaluation.claims_study import evaluate
+
+    out = _study_dir(settings, "rq1")
+    names = args.verifiers or settings.get("rq1", {}).get("verifiers", ["nli", "llm-judge", "lexical"])
+    verifiers = _verifiers(settings, names)
+
+    def progress(name, i, n):
+        sys.stderr.write(f"\r  verifier {name}: {i}/{n} answers   ")
+        if i == n:
+            sys.stderr.write("\n")
+
+    labels = [Path(args.labels)] + ([Path(args.second)] if args.second else [])
+    s = evaluate(out / "claims_manifest.jsonl", labels, verifiers, out,
+                 int(settings.get("evaluation", {}).get("bootstrap_samples", 2000)), settings.get("seed", 42), progress)
+    _p(f"\n{s['n_claims_labelled']} labelled claims · human labels {s['human_label_distribution']}")
+    _p(f"{'verifier':<16}{'precision':>10}{'recall':>8}{'F1':>8}{'kappa':>8}{'macro-F1':>10}")
+    for name, v in s["verifiers"].items():
+        b = v["binary"]
+        _p(f"{name:<16}{b['precision']:>10.3f}{b['recall']:>8.3f}{b['f1']:>8.3f}{b['kappa']:>8.3f}"
+           f"{v['three_class']['macro_f1']:>10.3f}")
+    _p(f"\nReport: {out / 'rq1_report.md'}")
+
+
+def cmd_rq3_export(settings, args) -> None:
+    from .evaluation.correctness_study import export_answers
+    from .evaluation.runner import load_questions
+
+    questions = {q["id"]: q for q in load_questions(settings.path("questions_file"), "all")}
+    sheet, manifest = export_answers(settings.path("results_dir") / args.split / "runs", questions,
+                                     _study_dir(settings, "rq3"))
+    n = sum(1 for _ in manifest.open(encoding="utf-8"))
+    _p(f"Exported {n} answers for labelling: {sheet}")
+    _p("Fill human_correctness with correct / partially_correct / incorrect by comparing the system answer with")
+    _p("the official reference answer and evidence. Then: python -m harag rq3-eval <copy.csv>")
+
+
+def cmd_rq3_eval(settings, args) -> None:
+    from .evaluation.correctness_study import evaluate
+
+    out = _study_dir(settings, "rq3")
+    split_dir = settings.path("results_dir") / args.split
+    ragas = sorted(split_dir.glob("ragas_*.csv"))
+    labels = [Path(args.labels)] + ([Path(args.second)] if args.second else [])
+    s = evaluate(out / "answers_manifest.jsonl", labels, out, args.partial, ragas,
+                 int(settings.get("evaluation", {}).get("bootstrap_samples", 2000)), seed=settings.get("seed", 42))
+    _p(f"\n{s['n_items_labelled']} labelled answers · {s['label_distribution']}")
+    _p(f"{'score':<34}{'AUROC':>8}  95% CI")
+    for k, v in s["discrimination"].items():
+        _p(f"{k:<34}{v['auroc']:>8.3f}  [{v['auroc_ci95'][0]:.3f}, {v['auroc_ci95'][1]:.3f}]")
+    _p(f"Components ranked by contribution (drop-one CV): {', '.join(s['component_ranking_by_contribution'])}")
+    _p(f"\nReport: {out / 'rq3_report.md'}")
 
 
 def cmd_ragas(settings, args) -> None:
@@ -222,15 +299,21 @@ def main(argv: list[str] | None = None) -> None:
         if name == "evaluate":
             p.add_argument("--configs", nargs="+", choices=list(CONFIGS))
 
-    e = sub.add_parser("annotate-export", help="export a blind sample for human labelling")
-    e.add_argument("--split", default="test")
-    e.add_argument("--configs", nargs="+", default=["A", "B"])
-    e.add_argument("--n", type=int, default=100)
-
-    k = sub.add_parser("kappa", help="judge vs human agreement")
-    k.add_argument("sample")
-    k.add_argument("key")
-    k.add_argument("--second", help="second annotator's file (inter-annotator kappa)")
+    e1 = sub.add_parser("rq1-export", help="RQ1: export claims for blind human labelling")
+    e1.add_argument("--split", default="test")
+    e1.add_argument("--n", type=int, default=None, help="uniform random sample of N claims (default: all)")
+    v1 = sub.add_parser("rq1-eval", help="RQ1: verifier accuracy vs human claim labels")
+    v1.add_argument("labels", help="labelled copy of results/rq1/claims_to_label.csv")
+    v1.add_argument("--second", help="second annotator's labelled copy (inter-annotator agreement)")
+    v1.add_argument("--verifiers", nargs="+", help="nli llm-generator llm-judge lexical (default from config)")
+    e3 = sub.add_parser("rq3-export", help="RQ3: export answers for blind correctness labelling")
+    e3.add_argument("--split", default="test")
+    v3 = sub.add_parser("rq3-eval", help="RQ3: confidence score vs human-judged correctness")
+    v3.add_argument("labels", help="labelled copy of results/rq3/answers_to_label.csv")
+    v3.add_argument("--second", help="second annotator's labelled copy")
+    v3.add_argument("--partial", default="incorrect", choices=["incorrect", "correct", "exclude"],
+                    help="how to count partially correct answers (default: as not correct)")
+    v3.add_argument("--split", default="test", help="split whose ragas_*.csv files to include, if any")
 
     r = sub.add_parser("ragas", help="optional RAGAS cross-check of saved runs")
     r.add_argument("-c", default="A", choices=list(CONFIGS))
@@ -243,7 +326,8 @@ def main(argv: list[str] | None = None) -> None:
     settings = load_settings(args.config)
     {
         "ingest": cmd_ingest, "check": cmd_check, "ask": cmd_ask, "calibrate": cmd_calibrate,
-        "evaluate": cmd_evaluate, "annotate-export": cmd_annotate_export, "kappa": cmd_kappa, "ragas": cmd_ragas,
+        "evaluate": cmd_evaluate, "rq1-export": cmd_rq1_export, "rq1-eval": cmd_rq1_eval,
+        "rq3-export": cmd_rq3_export, "rq3-eval": cmd_rq3_eval, "ragas": cmd_ragas,
     }[args.cmd](settings, args)
 
 

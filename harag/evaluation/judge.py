@@ -12,7 +12,7 @@ Metric definitions (following RAGAS, Es et al. 2023):
   correctness       = agreement with the expert reference answer (correct / partially / incorrect)
 
 Use a judge model that differs from (and is stronger than) the generator to limit self-preference
-bias, and validate it against human labels (see `annotate-export` and `kappa`).
+bias, and validate it against the human labels of RQ1 (`rq1-eval`) and RQ3 (`rq3-eval`).
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 
 from .. import prompts
+from ..confidence import answer_relevancy
 from ..embeddings import Embedder
 from ..llm import BaseLLM
 from ..textutils import content_tokens, is_abstention, numbers_in, split_sentences, strip_citations
@@ -78,16 +79,7 @@ class LLMJudge:
         return j
 
     def relevancy(self, question: str, answer: str) -> float:
-        data = self.llm.chat_json(
-            [{"role": "system", "content": prompts.RELEVANCY_SYSTEM.format(n=self.n_questions)},
-             {"role": "user", "content": prompts.RELEVANCY_USER.format(answer=strip_citations(answer))}],
-            task="relevancy_questions", meta={"answer": answer},
-        )
-        generated = [str(q) for q in data.get("questions", []) if str(q).strip()]
-        if not generated:
-            return 0.0
-        vecs = self.embedder.embed_documents([question] + generated)
-        return round(float(np.mean([_cosine(vecs[0], v) for v in vecs[1:]])), 4)
+        return round(answer_relevancy(question, answer, self.embedder, self.llm, self.n_questions), 4)
 
     def correctness(self, question: str, answer: str, reference: str) -> tuple[str, float]:
         data = self.llm.chat_json(

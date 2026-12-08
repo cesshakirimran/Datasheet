@@ -55,7 +55,8 @@ def summarize(rows: list[dict]) -> dict:
         "selective_hallucination_rate": (len(halluc) / len(answered)) if answered else None,
         "unanswerable_abstention": (sum(not r["answered"] for r in unans) / len(unans)) if unans else None,
         "flagged_share": (sum(r["decision"] == "flag" for r in rows) / n) if n else None,
-        "corrected_share": (sum(bool(r.get("corrected")) for r in rows) / n) if n else None,
+        "repaired_share": (sum(bool(r.get("repaired")) for r in rows) / n) if n else None,
+        "detected_share": (sum(bool(r.get("hallucination_detected")) for r in rows) / n) if n else None,
         "mean_latency_s": _mean(r["latency_s"] for r in rows),
         "p95_latency_s": float(np.percentile([r["latency_s"] for r in rows], 95)) if rows else None,
         "mean_llm_calls": _mean(r["llm_calls"] for r in rows),
@@ -97,8 +98,8 @@ def confidence_quality(rows: list[dict]) -> dict:
     scored = _pregate_scored(rows)
     y = [0 if r["judge"]["hallucinated"] else 1 for r in scored]  # 1 = grounded
     out = {"n_scored": len(scored)}
-    for key in ("confidence", "retrieval", "similarity", "faithfulness"):
-        out[f"auroc_{key}"] = auroc(y, [r["signals"][key] for r in scored])
+    for key in ("confidence", "retrieval", "similarity", "faithfulness", "relevancy"):
+        out[f"auroc_{key}"] = auroc(y, [r["signals"].get(key, 0.0) for r in scored])
     out["ece_confidence"] = expected_calibration_error([r["signals"]["confidence"] for r in scored], y)
     rc = risk_coverage(rows)
     out["aurc"] = rc["aurc"]

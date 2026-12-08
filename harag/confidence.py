@@ -1,18 +1,20 @@
-"""Confidence scoring.
+"""Composite confidence score (RQ3).
 
-Three signals, each in [0, 1]:
-  R  retrieval relevance   mean reranker score of the top passages (does the knowledge base cover the question?)
-  S  semantic similarity   how close each answer sentence is to the passages in embedding space
-  F  faithfulness          share of answer claims verified against the passages
+Four components, each in [0, 1]:
+  R   retrieval relevance   mean reranker score of the top passages (does the knowledge base cover the question?)
+  S   semantic similarity   how close each answer sentence is to the retrieved passages in embedding space
+  F   faithfulness          RAGAS faithfulness: share of the answer's claims supported by the passages
+  AR  answer relevancy      RAGAS answer relevancy: mean cosine similarity between the question and questions
+                            that an LLM generates from the answer (a vague or off-topic answer scores low)
 
 Combined score:
-  weighted:  C = wR*R + wS*S + wF*F            (weights sum to 1)
-  logistic:  C = sigmoid(b + aR*R + aS*S + aF*F) (fitted on the calibration split; C is then a probability
-                                                   that the answer is NOT hallucinated)
+  weighted:  C = wR*R + wS*S + wF*F + wAR*AR              (weights sum to 1)
+  logistic:  C = sigmoid(b + aR*R + aS*S + aF*F + aAR*AR) (fitted on the calibration split; C is then an
+                                                          estimated probability that the answer is reliable)
 Decision with threshold tau and band:
-  C >= tau          -> answer
+  C >= tau            -> answer
   tau-band <= C < tau -> answer with a low-confidence flag
-  C < tau-band      -> abstain
+  C < tau-band        -> abstain
 """
 from __future__ import annotations
 
@@ -23,11 +25,14 @@ from pathlib import Path
 
 import numpy as np
 
+from . import prompts
 from .embeddings import Embedder
-from .textutils import split_sentences, strip_citations
+from .textutils import is_abstention, split_sentences, strip_citations
 from .vectorstore import Hit
 
-SIGNALS = ("retrieval", "similarity", "faithfulness")
+SIGNALS = ("retrieval", "similarity", "faithfulness", "relevancy")
+SIGNAL_LABELS = {"retrieval": "R retrieval relevance", "similarity": "S semantic similarity",
+                 "faithfulness": "F faithfulness (RAGAS)", "relevancy": "AR answer relevancy (RAGAS)"}
 
 
 @dataclass
@@ -35,10 +40,11 @@ class Signals:
     retrieval: float
     similarity: float
     faithfulness: float
+    relevancy: float
     confidence: float = 0.0
 
     def vector(self) -> list[float]:
-        return [self.retrieval, self.similarity, self.faithfulness]
+        return [getattr(self, k) for k in SIGNALS]
 
     def to_dict(self) -> dict:
         return {k: round(float(v), 4) for k, v in asdict(self).items()}
@@ -63,11 +69,36 @@ def similarity_signal(answer: str, hits: list[Hit], embedder: Embedder) -> float
     return float(np.clip(sims.max(axis=1), 0.0, 1.0).mean())
 
 
+def answer_relevancy(question: str, answer: str, embedder: Embedder, llm=None, n: int = 3) -> float:
+    """RAGAS answer relevancy (Es et al. 2023).
+
+    The LLM writes n questions that the answer would respond to; the score is the mean cosine similarity
+    between the original question and those questions. Evasive answers produce no questions and score 0.
+    Without an LLM, falls back to the cosine similarity between the question and the answer.
+    """
+    clean = strip_citations(answer)
+    if not clean or is_abstention(answer):
+        return 0.0
+    if llm is None:
+        vecs = embedder.embed_documents([question, clean])
+        return float(np.clip(vecs[0] @ vecs[1], 0.0, 1.0))
+    data = llm.chat_json(
+        [{"role": "system", "content": prompts.RELEVANCY_SYSTEM.format(n=n)},
+         {"role": "user", "content": prompts.RELEVANCY_USER.format(answer=clean)}],
+        task="relevancy_questions", meta={"answer": answer, "question": question},
+    )
+    generated = [str(q) for q in data.get("questions", []) if str(q).strip()][:n]
+    if not generated:
+        return 0.0
+    vecs = embedder.embed_documents([question] + generated)
+    return float(np.mean([np.clip(vecs[0] @ v, 0.0, 1.0) for v in vecs[1:]]))
+
+
 class ConfidenceScorer:
     def __init__(self, cfg: dict, calibration_path: Path | None = None) -> None:
         self.method = cfg.get("method", "weighted")
         w = cfg.get("weights", {})
-        self.weights = {k: float(w.get(k, 1 / 3)) for k in SIGNALS}
+        self.weights = {k: float(w.get(k, 1 / len(SIGNALS))) for k in SIGNALS}
         self.threshold = float(cfg.get("threshold", 0.6))
         self.flag_band = float(cfg.get("flag_band", 0.0))
         self.logistic: dict | None = None
@@ -77,14 +108,15 @@ class ConfidenceScorer:
 
     def load_calibration(self, path: Path) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if set(data.get("weights", {})) != set(SIGNALS):
+            return  # calibration from an older version with other components: ignore it
         self.weights = data["weights"]
         self.logistic = data.get("logistic")
         key = "threshold_logistic" if self.method == "logistic" else "threshold_weighted"
         self.threshold = float(data.get(key, self.threshold))
         self.source = str(path)
 
-    def combine(self, retrieval: float, similarity: float, faithfulness: float) -> float:
-        x = {"retrieval": retrieval, "similarity": similarity, "faithfulness": faithfulness}
+    def combine(self, **x: float) -> float:
         if self.method == "logistic":
             if not self.logistic:
                 raise RuntimeError("confidence.method=logistic requires a calibration file (run `calibrate`)")

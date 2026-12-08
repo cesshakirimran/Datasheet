@@ -87,8 +87,22 @@ def _blocks_with_sections(text: str) -> tuple[str, list[tuple[str, str]]]:
             blocks.append((section, " ".join(paragraph).strip()))
             paragraph.clear()
 
+    code: list[str] | None = None  # lines of an open ``` fence
     for raw in text.splitlines():
         line = raw.strip()
+        if line.startswith("```"):
+            if code is None:  # opening fence
+                flush()
+                code = []
+            else:             # closing fence: the whole code block becomes one block
+                if code:
+                    blocks.append((section, "Code: " + " ; ".join(code)))
+                code = None
+            continue
+        if code is not None:  # inside a fence, '#' starts a shell comment, not a heading
+            if line:
+                code.append(line)
+            continue
         m = _HEADING.match(line)
         if m:
             flush()

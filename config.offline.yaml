@@ -35,3 +35,7 @@ verification:
 
 confidence:
   calibration_file: results_offline/calibration.json
+  relevancy: llm
+
+rq1:
+  verifiers: [lexical, llm-judge]

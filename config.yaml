@@ -58,14 +58,16 @@ verification:
   nli_model: cross-encoder/nli-deberta-v3-base
   support_threshold: 0.5 # entailment probability needed for "supported"
   claim_extraction: llm  # llm | sentences
-  max_correction_rounds: 1
+  max_repair_rounds: 1    # how often an answer with unsupported claims is rewritten
 
 confidence:
   method: weighted       # weighted | logistic (logistic needs a calibration file)
-  weights:
-    retrieval: 0.33      # R: reranker relevance of retrieved chunks
-    similarity: 0.33     # S: semantic similarity answer <-> context
-    faithfulness: 0.34   # F: share of verified claims
+  weights:               # composite confidence C (RQ3); replaced by fitted weights after `calibrate`
+    retrieval: 0.25      # R: reranker relevance of the retrieved passages
+    similarity: 0.25     # S: semantic similarity answer <-> passages
+    faithfulness: 0.25   # F: RAGAS faithfulness = share of claims verified against the passages
+    relevancy: 0.25      # AR: RAGAS answer relevancy = question <-> questions generated from the answer
+  relevancy: llm         # llm (RAGAS method, 1 extra LLM call) | embedding (question-answer cosine, no LLM)
   threshold: 0.60        # tau: below it the system abstains
   flag_band: 0.0         # >0: answers with tau-band <= C < tau are shown with a low-confidence warning
                          # (keep 0 for the experiments; flagged answers count as answered)
@@ -74,6 +76,9 @@ confidence:
 calibration:
   strategy: coverage     # coverage | youden
   min_coverage: 0.80     # for "coverage": lowest hallucination rate while the gate keeps >= 80% of answers to answerable questions
+
+rq1:                     # claim-level verification study: verifiers compared with the human claim labels
+  verifiers: [nli, llm-generator, llm-judge, lexical]
 
 evaluation:
   configs: [A, B, C, D]
