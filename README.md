@@ -12,8 +12,23 @@ analysis.
 Everything runs locally and free of API cost: **Qwen2.5-7B-Instruct (Q4_K_M) through Ollama**,
 **E5-base-v2** embeddings on CPU and **ChromaDB**.
 
-Documentation: [research design: methodology → code → command](docs/RESEARCH_DESIGN.md) ·
+**Start here:** [What to do next – step-by-step guide](docs/NEXT_STEPS.md) ·
+[research design: methodology → code → command](docs/RESEARCH_DESIGN.md) ·
 [project documentation](docs/PROJECT_DOCUMENTATION.md)
+
+## Project status
+
+| Part | Status |
+| --- | --- |
+| Knowledge base download, chunking, E5 embeddings, ChromaDB index | done |
+| Baseline and hallucination-aware pipelines, confidence score | done |
+| Streamlit end-user interface | done |
+| Pilot report, main run, blind annotation workbook, RQ1–RQ3 analysis | done |
+| Tests (offline, mock servers) and CI | done, passing |
+| Run with the real models on the thesis laptop | **to do** ([guide](docs/NEXT_STEPS.md), steps 1–3) |
+| Write the 10 pilot + 60 main queries | **to do** (step 4) |
+| Pilot and its decisions, main run | **to do** (steps 5–6) |
+| Annotate 60 responses, analysis, write-up | **to do** (steps 7–9) |
 
 ![Architecture](docs/architecture.png)
 
@@ -79,7 +94,8 @@ python -m harag annotation-import results/annotation/annotation_workbook.xlsx
 python -m harag analyse            # results/analysis/report.md + figures + results.json
 ```
 
-`scripts/run_experiment.ps1` runs steps 2–4 in order (macOS/Linux: `scripts/run_experiment.sh`). Runs resume
+The full checklist with explanations, time estimates and troubleshooting is in
+[docs/NEXT_STEPS.md](docs/NEXT_STEPS.md). `scripts/run_experiment.ps1` runs steps 2–4 in order (macOS/Linux: `scripts/run_experiment.sh`). Runs resume
 after an interruption, and every LLM response is cached, so a rerun with the same settings gives the same output.
 
 ## Try it without models
@@ -114,7 +130,7 @@ harag/
 app.py                    Streamlit end-user interface
 config.yaml               thesis configuration;  config.offline.yaml: offline example
 examples/github_docs/     example corpus + example queries (offline profile and tests)
-docs/                     research design, project documentation, architecture diagram
+docs/                     next steps, research design, project documentation, architecture diagram
 scripts/                  experiment scripts (PowerShell, bash), offline demo
 tests/                    unit + end-to-end tests (mock Ollama and Zendesk servers)
 ```
