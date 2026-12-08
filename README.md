@@ -1,306 +1,127 @@
-# Hallucination-Aware RAG Knowledge Base (prototype)
+# Hallucination-Aware RAG Knowledge Base (MSc thesis prototype)
 
 [![Tests](https://github.com/cesshakirimran/Datasheet/actions/workflows/tests.yml/badge.svg)](https://github.com/cesshakirimran/Datasheet/actions/workflows/tests.yml)
 
-A retrieval-augmented question-answering system over an enterprise help-centre corpus (the official
-[GitHub Docs](https://docs.github.com)). It checks every claim of its answers against the retrieved
-documentation, repairs unsupported claims, scores its confidence and abstains instead of guessing. The
-repository also contains the complete evaluation for the three research questions, including blind
-human-labelling workflows.
+Software for the thesis *Design and Evaluation of a Hallucination-Aware Retrieval-Augmented Knowledge Base System
+for Enterprise Knowledge Management*. It implements the configuration of Chapter 4: a question-answering system
+over the **Web of Science Help Center** that checks each claim of an answer against the retrieved articles,
+repairs hallucinated claims once, and reports a composite confidence score. It also contains everything
+needed to run the experiment and answer RQ1–RQ3: pilot, main run, a blind Excel annotation workbook and the
+analysis.
 
-Everything runs locally with open models (Ollama + Hugging Face), or with any OpenAI-compatible API.
+Everything runs locally and free of API cost: **Qwen2.5-7B-Instruct (Q4_K_M) through Ollama**,
+**E5-base-v2** embeddings on CPU and **ChromaDB**.
 
-Documentation: [research design (RQ → method → command)](docs/RESEARCH_DESIGN.md) ·
+Documentation: [research design: methodology → code → command](docs/RESEARCH_DESIGN.md) ·
 [project documentation](docs/PROJECT_DOCUMENTATION.md)
 
-```
-question ─► retrieve (dense vectors) ─► rerank (cross-encoder) ─► generate answer with [n] citations     ← A: baseline
-                                                                        │
-           DETECT   split the answer into atomic claims ─► verify each claim against the passages (NLI / LLM judge)
-                                                                        │
-           REPAIR   rewrite the answer without the unsupported claims (or abstain)                        ← B
-                                                                        │
-           SCORE    C = f(R retrieval relevance, S semantic similarity, F faithfulness, AR answer relevancy)
-           GATE     C ≥ τ → answer   ·   C < τ → abstain                                                  ← C (gate only), D (all)
-```
+![Architecture](docs/architecture.png)
 
-## Research questions and where they are answered
+## The two pipelines
 
-| | Question | Measured by | Command | Output |
-| --- | --- | --- | --- | --- |
-| **Main** | How do detection, verification, repair and confidence scoring affect the reliability of QA over an enterprise help-centre corpus compared with baseline RAG? | RQ1 + RQ2 + RQ3 together | all below | all below |
-| **RQ1** | How accurately does claim-level verification identify unsupported or contradicted claims, compared with human labels? | Precision, recall, F1, κ, MCC, 3-class confusion matrix, answer-level detection, AUROC of the NLI score; inter-annotator κ | `rq1-export` → label → `rq1-eval` | `results/rq1/rq1_report.md` |
-| **RQ2** | How does hallucination-aware RAG compare with baseline RAG on faithfulness, answer relevance, hallucination rate and answer coverage? | Configs A–D on the same test questions; McNemar, bootstrap CI, Wilcoxon | `calibrate` → `evaluate` | `results/test/report.md` |
-| **RQ3** | How well does the composite confidence score (R, S, RAGAS faithfulness F, RAGAS answer relevancy AR) predict human-judged correctness, and which components contribute most? | AUROC with CIs per component and composite, logistic coefficients, cross-validated drop-one ablation, calibration, accuracy–coverage | `rq3-export` → label → `rq3-eval` | `results/rq3/rq3_report.md` |
-
-Human claim labels (RQ1) and human correctness labels against official reference answers (RQ3) are the
-independent references; the LLM judge used for RQ2 is validated against both.
-
-## What is in the project
-
-| Component | Files | What it does |
+| | Baseline RAG | Hallucination-aware RAG |
 | --- | --- | --- |
-| Help-centre corpus | `tools/build_github_docs_corpus.py`, `data/corpus/`, `data/corpus_sources.csv` | 53 official GitHub Docs articles (2FA, passkeys, account security, tokens, SSH, commit signing, billing, account), built reproducibly from the github/docs repository |
-| Evaluation questions | `data/eval/make_questions.py`, `data/eval/questions.jsonl` | 137 questions: 102 answerable + 10 multi-passage with reference answers and verbatim evidence quotes, 25 unanswerable near misses |
-| Ingestion and retrieval | `harag/documents.py`, `embeddings.py`, `vectorstore.py`, `reranker.py` | Section-aware chunking, bge embeddings, exact cosine search, bge cross-encoder reranker |
-| Generation | `harag/pipeline.py`, `prompts.py`, `llm.py` | Grounded answers with [n] citations; any OpenAI-compatible LLM; SQLite response cache with cost tracking |
-| Detection and verification | `harag/verifier.py` | Atomic claim extraction; verification by NLI (DeBERTa-v3), LLM-as-a-judge, or lexical overlap |
-| Repair | `harag/pipeline.py` | Rewrites answers so unsupported claims are removed, or abstains |
-| Confidence scoring | `harag/confidence.py`, `evaluation/calibration.py` | R, S, F, AR combined (weighted or logistic), fitted on the calibration split |
-| RQ2 evaluation | `evaluation/runner.py`, `judge.py`, `metrics.py`, `report.py` | Configs A–D, LLM judge, metrics, statistical tests, figures, report |
-| RQ1 study | `evaluation/claims_study.py` | Blind claim export; every verifier scored against human claim labels |
-| RQ3 study | `evaluation/correctness_study.py` | Blind answer export; confidence components vs human correctness |
-| RAGAS cross-check | `evaluation/ragas_eval.py` | Optional official RAGAS library scores (also used as extra predictors in RQ3) |
-| Demo and annotation UI | `app.py` | Ask (baseline vs hallucination-aware side by side), results, **Annotate** (label claims and answers), knowledge base upload |
+| Retrieval | E5-base-v2 + ChromaDB (HNSW, cosine), top 5 chunks | same retrieved chunks |
+| Answer | Qwen2.5, evidence-based prompt, temperature 0 | same initial answer |
+| Verification | – | LLM extracts claims; LLM-as-a-judge labels each claim supported / unsupported / contradicted against the retrieved context (JSON) |
+| Repair | – | one generative repair if any claim is unsupported or contradicted, then one post-repair verification pass |
+| Output | answer + sources | final answer + source articles + confidence C = (RR + SS + F + AR) / 4 |
 
-## The four configurations
+No abstention gate and no weight optimisation: C is shown to the user as an indicator of reliability.
 
-| | Retrieval + rerank + generation | Detection + repair | Confidence gate (abstain) |
+## Research questions
+
+| | Measures | Data | Command |
 | --- | --- | --- | --- |
-| **A** Baseline RAG | ✓ | | |
-| **B** + Verification & repair | ✓ | ✓ | |
-| **C** + Confidence gate | ✓ | (verification used only for the score) | ✓ |
-| **D** Hallucination-aware RAG | ✓ | ✓ | ✓ |
+| **RQ1** verification accuracy | precision, recall, F1 (hallucinated = unsupported ∪ contradicted), 2×2 and 3-class confusion | system claim labels vs human claim labels, initial responses of the 30 annotated queries | `analyse` |
+| **RQ2** baseline vs hallucination-aware | RAGAS faithfulness and answer relevancy; hallucination rate HR, HR reduction (pp), answer coverage AC | RAGAS on all 60 main queries; HR and AC from 60 human-annotated response records | `analyse` |
+| **RQ3** confidence vs correctness | AUROC, reliability table (0–0.33 / >0.33–0.66 / >0.66–1), leave-one-component-out ΔAUROC | C of the 30 annotated hallucination-aware responses vs human binary correctness | `analyse` |
+| secondary | latency per stage, LLM calls, tokens; API cost 0 | all main queries | `analyse` |
 
-All four share the same retriever, prompt, models and questions, so differences come only from the added
-components. B and C are ablations that show what each component contributes.
+## Quick start (Windows 11, the thesis laptop)
 
-## The help-centre corpus
+1. Install [Python 3.11](https://www.python.org/downloads/) and [Ollama](https://ollama.com/download), then in PowerShell:
 
-The corpus is the official GitHub help centre, **GitHub Docs**, licensed under
-[CC BY 4.0](https://github.com/github/docs/blob/main/LICENSE). `tools/build_github_docs_corpus.py` takes the
-Markdown source from the [github/docs](https://github.com/github/docs) repository, resolves its Liquid
-templating for GitHub.com (Free/Pro/Team) and writes clean articles; `data/corpus_sources.csv` records each
-article's official URL and the source commit. To rebuild or update it:
-
-```bash
-git clone --depth 1 --filter=blob:none --sparse https://github.com/github/docs.git ghdocs
-git -C ghdocs sparse-checkout set content/authentication content/billing content/account-and-profile \
-    data/variables data/reusables data/features
-python tools/build_github_docs_corpus.py ghdocs
-python data/eval/make_questions.py      # re-checks every evidence quote against the new articles
+```powershell
+ollama pull qwen2.5:7b-instruct-q4_K_M
+git clone https://github.com/cesshakirimran/Datasheet.git
+cd Datasheet
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
-Every answerable question carries verbatim quotes from the official article it is answered by;
-`make_questions.py` refuses to write the question set if any quote is missing from the corpus.
+2. Build the knowledge base and check the setup:
 
----
+```powershell
+python -m harag fetch        # Web of Science Help Center articles -> data/wos/articles.jsonl
+python -m harag ingest       # 256-token chunks, E5-base-v2, ChromaDB -> data/index/
+python -m harag check
+python -m harag ask "How do I export records to EndNote?"
+streamlit run app.py         # end-user interface
+```
 
-## 1. Quick check without any models (2 minutes)
+3. Prepare the queries (by hand, from the official articles):
 
-The offline profile uses a deterministic fake LLM that deliberately injects errors, TF-IDF retrieval and a
-lexical verifier. It only proves the code runs end to end. **Its numbers are not research results.**
+```powershell
+python -m harag queries-template   # data/queries/queries.xlsx: 10 pilot + 60 main rows
+python -m harag queries-validate
+```
+
+4. Run the experiment and annotate:
+
+```powershell
+python -m harag pilot              # 10 pilot queries -> results/pilot/pilot_report.md (feasibility checks)
+python -m harag run                # 60 main queries, both pipelines -> results/main/records.jsonl
+python -m harag annotation-export  # results/annotation/annotation_workbook.xlsx (blind, 60 response records)
+#   ... annotate the workbook in Excel ...
+python -m harag annotation-import results/annotation/annotation_workbook.xlsx
+python -m harag analyse            # results/analysis/report.md + figures + results.json
+```
+
+`scripts/run_experiment.ps1` runs steps 2–4 in order (macOS/Linux: `scripts/run_experiment.sh`). Runs resume
+after an interruption, and every LLM response is cached, so a rerun with the same settings gives the same output.
+
+## Try it without models
+
+The offline profile uses a CC BY 4.0 example corpus (53 GitHub Docs articles), an example query set in the
+thesis format, a deterministic "demo" LLM that injects errors on purpose, and synthetic labels. It tests every
+step in a few seconds. **Its numbers are not results.**
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt    # or: conda env create -f environment.yml && conda activate harag
-
-bash scripts/run_offline_demo.sh   # ingest -> ask -> calibrate -> evaluate -> rq1/rq3 exports
+pip install -r requirements-core.txt
+bash scripts/run_offline_demo.sh     # or run the commands inside it with --config config.offline.yaml
 python -m pytest -q
 ```
 
-On Windows without bash, run the commands listed in `scripts/run_offline_demo.sh` one by one.
-
-## 2. Real setup
-
-### 2.1 Models
-
-Install [Ollama](https://ollama.com) and pull a generator and a judge model. The judge should differ from
-the generator and ideally be stronger:
-
-```bash
-ollama pull llama3.1:8b     # generator (~5 GB, runs on 16 GB RAM laptops)
-ollama pull qwen2.5:14b     # judge (~9 GB); on weaker machines use qwen2.5:7b
-```
-
-The embedding, reranker and NLI models (`BAAI/bge-small-en-v1.5`, `BAAI/bge-reranker-base`,
-`cross-encoder/nli-deberta-v3-base`) download automatically from Hugging Face on first use (~1.5 GB).
-
-**Using an API instead of Ollama.** Edit `llm` and/or `judge` in `config.yaml`:
-
-```yaml
-judge:
-  provider: openai-compatible
-  base_url: https://api.openai.com/v1
-  api_key: ${OPENAI_API_KEY}
-  model: gpt-4o-mini
-```
-
-Any OpenAI-compatible server works the same way (Azure OpenAI, Groq, Together, vLLM, LM Studio).
-
-### 2.2 RQ2: run the comparison
-
-```bash
-python -m harag check          # verifies the LLM endpoints and models load
-python -m harag ingest         # builds data/index from data/corpus
-python -m harag ask "How long is the 2FA check up period?" --compare
-
-python -m harag calibrate      # runs A and B on the calibration split, fits confidence weights + threshold
-python -m harag evaluate       # runs A, B, C, D on the test split, judges, writes the RQ2 report
-streamlit run app.py           # demo UI
-```
-
-`bash scripts/run_experiment.sh` runs all of this plus the RQ1/RQ3 exports, and saves package versions and
-the Ollama model list to `results/`. After `pip install -e .`, `harag ...` is a shortcut for `python -m harag ...`.
-
-Output in `results/test/`: `report.md`, `summary.csv`, `summary.json`, `per_question.csv`, `figures/` and
-`runs/<config>.jsonl` (every answer with retrieved passages, claims, verdicts, signals and timings).
-
-### 2.3 RQ1 and RQ3: human labelling
-
-```bash
-python -m harag rq1-export     # every claim of the test answers -> results/rq1/claims_to_label.csv
-python -m harag rq3-export     # every answer the gate judges     -> results/rq3/answers_to_label.csv
-```
-
-Label in the app (**Annotate** tab: one item at a time, each annotator gets their own file in
-`results/rq1/` or `results/rq3/`) or in a copy of the CSV:
-
-- RQ1 `human_label`: `supported` / `unsupported` / `contradicted` (judge the claim only against the
-  passages shown; `unclear` or empty is excluded).
-- RQ3 `human_correctness`: `correct` / `partially_correct` / `incorrect` (compare with the official reference
-  answer and evidence; any substantive answer to an unanswerable question is incorrect).
-
-Annotators never see a verifier verdict or a confidence score. Then:
-
-```bash
-python -m harag rq1-eval results/rq1/labels_<annotator>.csv [--second results/rq1/labels_<other>.csv]
-python -m harag rq3-eval results/rq3/labels_<annotator>.csv [--second ...] [--partial incorrect|correct|exclude]
-```
-
-RQ1 compares the verifiers listed under `rq1.verifiers` in `config.yaml` (NLI, LLM judge with the generator
-model, LLM judge with the judge model, lexical baseline) on exactly the same claims. A second annotator on
-a subset gives inter-annotator agreement.
-
-### 2.4 Optional: official RAGAS scores
-
-```bash
-pip install -r requirements-ragas.txt      # or: pip install -e ".[ragas]"
-python -m harag ragas -c A                 # and -c B; writes results/test/ragas_<config>.csv
-```
-
-`rq3-eval` automatically adds the RAGAS library's faithfulness and answer relevancy as extra predictors when
-these files exist. Written for ragas 0.2.x; if an import fails with a newer version, adjust the imports in
-`harag/evaluation/ragas_eval.py`.
-
----
-
-## 3. Metrics
-
-**RQ2** (per configuration, judged on the test split)
-
-| Metric | Definition |
-| --- | --- |
-| Faithfulness | supported claims / all claims, judged against the retrieved passages (RAGAS definition) |
-| Answer relevancy | mean cosine similarity between the question and questions the judge generates from the answer (RAGAS definition) |
-| Hallucination rate | shown answers with at least one unsupported claim / all questions (abstaining is never a hallucination) |
-| Hallucination rate (answered) | shown hallucinated answers / shown answers |
-| Hallucination reduction | (rate of A − rate of X) / rate of A |
-| Coverage | answerable questions that receive an answer |
-| Accuracy | judge agreement with the reference answer on answerable questions |
-| Abstains on unanswerable | unanswerable questions where the system abstains |
-| Detected / repaired | drafts in which the verifier detected a hallucination / answers the repair step rewrote |
-| Latency, LLM calls, tokens | cost per question (cached calls replayed with their originally measured latency) |
-
-Paired statistics against A: McNemar exact test, bootstrap 95% CI for the difference in hallucination rate,
-Wilcoxon signed-rank test on faithfulness.
-
-**RQ1**: positive class = claim not supported (unsupported or contradicted). Precision, recall, F1 with
-bootstrap 95% CIs, specificity, balanced accuracy, Cohen's κ, MCC; 3-class confusion matrix and macro-F1;
-answer-level detection; ROC/PR and AUROC for verifiers with a continuous score; inter-annotator κ.
-
-**RQ3**: target = human-judged correct. AUROC with bootstrap CIs and Spearman ρ (ordinal label) for R, S, F,
-AR, the calibrated composite C and an equal-weight mean; paired bootstrap tests of C against each component;
-standardised logistic-regression coefficients with CIs; repeated stratified k-fold CV AUROC of the full model,
-of each component alone and of the model without each component (contribution); Brier score, ECE and
-accuracy–coverage of C; LLM judge vs human correctness κ.
-
-## 4. Using another help centre or your own documents
-
-1. Put documents (.md, .txt, .pdf, .docx) in `data/corpus/` (or point `corpus_dir` elsewhere) and run `ingest`.
-2. For non-English documents (e.g. Hungarian), set `embeddings.model: BAAI/bge-m3`, `query_prefix: ""`,
-   `reranker.model: BAAI/bge-reranker-v2-m3`, and use a multilingual NLI model or `verification.method: llm`.
-3. Write questions in `data/eval/questions.jsonl` (one JSON object per line, as produced by `make_questions.py`):
-   `id`, `question`, `reference` (null if unanswerable), `evidence`, `answerable`, `type`, `topic`,
-   `source_docs`, `split` (`calib` for about a third, otherwise `test`).
-
-## 5. Settings worth experimenting with
-
-All in `config.yaml`: `retrieval.top_n`, `chunking.chunk_size`/`overlap`, `verification.method` (`nli` vs
-`llm`), `verification.max_repair_rounds`, `confidence.method` (`weighted` vs `logistic`),
-`confidence.relevancy` (`llm` RAGAS method vs `embedding`), `calibration.strategy` (`coverage` vs `youden`) and
-`min_coverage`, `confidence.flag_band` (show borderline answers with a warning instead of abstaining).
-
-## 6. Repository structure
+## Repository layout
 
 ```
-harag/                      Python package
-  config.py                 YAML config with inheritance and ${ENV} expansion
-  documents.py              loading + section-aware chunking (code blocks kept whole)
-  embeddings.py             sentence-transformers / OpenAI-compatible / TF-IDF embedders
-  vectorstore.py            persistent NumPy vector index
-  reranker.py               cross-encoder reranker
-  llm.py                    OpenAI-compatible client with cache and cost tracking; demo LLM for tests
-  prompts.py                every prompt used (quote these in an appendix)
-  verifier.py               claim extraction + NLI / LLM / lexical verifiers
-  confidence.py             R, S, F, AR and the composite score C
-  pipeline.py               RAGSystem and configurations A-D
-  cli.py                    command-line interface
-  evaluation/
-    runner.py, judge.py     RQ2: runs configurations, LLM-as-a-judge
-    metrics.py, report.py   RQ2: metrics, statistical tests, figures, report
-    calibration.py          fits confidence weights and threshold
-    claims_study.py         RQ1: claim-level verification vs human labels
-    correctness_study.py    RQ3: confidence components vs human correctness
-    ragas_eval.py           optional RAGAS cross-check
-app.py                      Streamlit demo and annotation UI
-config.yaml                 main configuration (Ollama + Hugging Face models)
-config.offline.yaml         offline smoke-test profile
-tools/
-  build_github_docs_corpus.py  builds data/corpus from the github/docs repository
-data/
-  corpus/                   53 GitHub Docs articles (CC BY 4.0)
-  corpus_sources.csv        article -> official URL, licence, source commit
-  eval/                     evaluation questions + the script that builds and validates them
-docs/
-  RESEARCH_DESIGN.md        research questions -> methods -> commands -> outputs
-  PROJECT_DOCUMENTATION.md  technical documentation
-  architecture.png          architecture diagram
-scripts/
-  run_offline_demo.sh       end-to-end smoke test without models
-  run_experiment.sh         full experiment with real models
-tests/                      unit tests (no models needed)
-.github/workflows/tests.yml CI: lint, unit tests and offline smoke test on every push
-requirements*.txt, environment.yml, pyproject.toml
+harag/
+  sources/zendesk.py      Zendesk Help Center API client, HTML -> text (images kept as metadata)
+  documents.py            documents, fixed-length token chunking (E5 tokenizer)
+  embeddings.py           E5 with query:/passage: prefixes (+ TF-IDF offline stand-in)
+  vectorstore.py          ChromaDB HNSW cosine store (+ NumPy offline store)
+  llm.py                  Ollama client (num_ctx, num_predict, seed, JSON mode, cache, token accounting)
+  prompts.py              all prompts (for the thesis appendix)
+  verifier.py             claim extraction + LLM-as-a-judge verification
+  ragas_metrics.py        RAGAS faithfulness + answer relevancy (official library or built-in)
+  confidence.py           RR, SS normalisation and composite confidence C
+  pipeline.py             baseline and hallucination-aware pipelines
+  queries.py              query template, loader, validator
+  evaluation/             experiment.py (pilot/main runs), annotation.py (Excel), analysis.py (RQ1-RQ3)
+  cli.py                  command-line interface
+app.py                    Streamlit end-user interface
+config.yaml               thesis configuration;  config.offline.yaml: offline example
+examples/github_docs/     example corpus + example queries (offline profile and tests)
+docs/                     research design, project documentation, architecture diagram
+scripts/                  experiment scripts (PowerShell, bash), offline demo
+tests/                    unit + end-to-end tests (mock Ollama and Zendesk servers)
 ```
 
-Generated folders (`data/index*/`, `results*/`, `.cache/`) are ignored by git.
+## Data and licensing notes
 
-## 7. Reproducibility notes
-
-- Temperature 0, fixed seed, and a cached LLM response for every prompt. Record the exact model tags
-  (`ollama list`) and package versions (`pip freeze`) with your results; `run_experiment.sh` does this.
-- Ollama model tags can be updated in place. Pin them or note the digest.
-- The corpus is pinned to a github/docs commit (see `data/corpus_sources.csv`); rebuilding from a newer
-  commit can change article text, so re-run `make_questions.py` to re-validate the evidence quotes.
-- Calibration and test questions never overlap; human labels are collected blind.
-
-## 8. Troubleshooting
-
-| Problem | Fix |
-| --- | --- |
-| `Cannot reach LLM endpoint` | Start Ollama (`ollama serve`) and check `base_url`; run `python -m harag check` |
-| `HTTP 400 ... response_format` | The client retries without JSON mode automatically; or set `json_mode: false` |
-| Newer OpenAI models reject `max_tokens`/`temperature` | Use models such as gpt-4o-mini, or edit the payload in `harag/llm.py` |
-| `Index was built with ... Re-run ingest` | The embedding model changed; run `ingest` again |
-| Slow NLI on CPU | Lower `retrieval.top_n`, or switch `verification.method` to `llm` |
-| Calibration warns "only one class" | The calibration split has no hallucinated (or no grounded) answers; add harder or unanswerable questions |
-| `rq1-eval` skips the `nli` verifier | `sentence-transformers` is not installed (`pip install -r requirements.txt`) |
-
-## Licence and attribution
-
-The help-centre articles in `data/corpus/` are from [GitHub Docs](https://docs.github.com) by GitHub, Inc.,
-licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); they were converted to plain
-Markdown (templating resolved, links and images removed). Each article's source is listed in
-`data/corpus_sources.csv`.
+- Web of Science Help Center content belongs to Clarivate. It is downloaded to `data/wos/` on your machine and is
+  **git-ignored**; do not commit it. Cite the help centre and the download date (`data/wos/fetch_meta.json`).
+- The example corpus in `examples/github_docs/` is from [github/docs](https://github.com/github/docs), CC BY 4.0.
+- Qwen2.5 is Apache 2.0; E5-base-v2 is MIT; ChromaDB and RAGAS are Apache 2.0.

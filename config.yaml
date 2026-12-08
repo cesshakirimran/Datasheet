@@ -1,85 +1,78 @@
-# Hallucination-aware RAG prototype: main configuration.
-#
-# Default setup runs fully locally:
-#   - generator and judge LLMs through Ollama's OpenAI-compatible API
-#   - embeddings, reranker and NLI verifier through sentence-transformers (Hugging Face)
-# Any OpenAI-compatible endpoint works (OpenAI, Azure OpenAI, Groq, Together, vLLM, LM Studio):
-# change base_url / model / api_key. Values like ${OPENAI_API_KEY} are read from environment variables.
+# Hallucination-aware RAG - thesis configuration (Chapter 4, "Recommended configuration").
+# Everything runs locally: Qwen2.5-7B-Instruct (Q4_K_M) through Ollama, E5-base-v2 on CPU, ChromaDB on disk.
+# API cost is 0. Paths are relative to this file.
 
-corpus_dir: data/corpus
+source:                                   # knowledge base (Section 4.2)
+  base_url: https://webofscience.zendesk.com   # Web of Science Help Center (Zendesk Help Center API)
+  locale: en-us
+  categories: []                          # empty = all categories; or names / ids to restrict
+  sections: []
+  include_outdated: false
+  exclude_labels: []
+  delay: 0.5                              # seconds between API requests (be polite)
+
+corpus: data/wos/articles.jsonl           # written by `python -m harag fetch` (not committed: Clarivate content)
 index_dir: data/index
-questions_file: data/eval/questions.jsonl
+queries_file: data/queries/queries.xlsx   # 10 pilot + 60 main queries, prepared manually
 results_dir: results
-cache_path: .cache/llm_cache.sqlite   # caches every LLM response -> reruns are cheap and reproducible
+cache_path: .cache/llm_cache.sqlite       # every LLM response is cached -> reruns are identical and cheap
 seed: 42
 
-chunking:
-  chunk_size: 180        # words per chunk (~250 tokens)
-  overlap: 30            # words shared between neighbouring chunks
+chunking:                                 # fixed-length chunking (Section 4.3.2)
+  strategy: fixed_tokens
+  chunk_size: 256                         # tokens
+  overlap: 50                             # tokens
+  tokenizer: intfloat/e5-base-v2          # count tokens with the embedding model's tokenizer
 
-embeddings:
-  provider: sentence-transformers     # sentence-transformers | openai | tfidf
-  model: BAAI/bge-small-en-v1.5       # use BAAI/bge-m3 for Hungarian / multilingual documents
-  query_prefix: "Represent this sentence for searching relevant passages: "
-  # for provider "openai" (e.g. Ollama: model nomic-embed-text):
-  base_url: http://localhost:11434/v1
-  api_key: ollama
+embeddings:                               # Section 4.3.3
+  provider: sentence-transformers
+  model: intfloat/e5-base-v2              # 768 dimensions, max 512 tokens
+  device: cpu
+  query_prefix: "query: "
+  passage_prefix: "passage: "
 
-reranker:
-  provider: cross-encoder             # cross-encoder | none
-  model: BAAI/bge-reranker-base
+vector_store:
+  provider: chroma                        # HNSW index, default parameters except:
+  collection: wos_help_center
+  distance: cosine
 
 retrieval:
-  top_k: 8               # candidates from vector search
-  top_n: 4               # chunks passed to the generator after reranking
+  top_k: 5                                # dense retrieval, no reranking
 
-llm:                     # generator model
-  provider: openai-compatible         # openai-compatible | demo
-  base_url: http://localhost:11434/v1
-  api_key: ollama
-  model: llama3.1:8b
+llm:                                      # Section 4.3.1 - one model for every LLM task
+  provider: ollama
+  base_url: http://localhost:11434
+  model: qwen2.5:7b-instruct-q4_K_M
   temperature: 0.0
-  max_tokens: 400
-  json_mode: true        # set false if your endpoint rejects response_format
-  timeout: 180
+  seed: 42
+  num_ctx: 4096                           # context window
+  keep_alive: 30m
+  timeout: 600
+  max_tokens:                             # num_predict per task
+    generate: 400                         # answers
+    repair: 400
+    extract_claims: 512
+    verify_claims: 1024
+    ragas_statements: 512
+    ragas_verdicts: 1024
+    relevancy_questions: 256
+    ragas: 1024                           # RAGAS library back-end
+    default: 512
 
-judge:                   # evaluation judge, ideally a different and stronger model than the generator
-  provider: openai-compatible
-  base_url: http://localhost:11434/v1
-  api_key: ollama
-  model: qwen2.5:14b
-  temperature: 0.0
-  max_tokens: 800
-  json_mode: true
-  timeout: 300
+verification:                             # Section 4.4
+  method: llm                             # LLM-as-a-judge, structured JSON
+  claim_extraction: llm
+  post_repair_verification: true          # one verification pass after the single repair attempt (confirm in pilot)
 
-verification:
-  method: nli            # nli | llm | lexical   (runtime claim verifier)
-  nli_model: cross-encoder/nli-deberta-v3-base
-  support_threshold: 0.5 # entailment probability needed for "supported"
-  claim_extraction: llm  # llm | sentences
-  max_repair_rounds: 1    # how often an answer with unsupported claims is rewritten
+ragas:                                    # Section 4.5.2 / RQ2
+  backend: library                        # library (official RAGAS) | builtin (same definitions; fallback after pilot)
+  n_questions: 3                          # questions generated for answer relevancy
+  timeout: 900
 
-confidence:
-  method: weighted       # weighted | logistic (logistic needs a calibration file)
-  weights:               # composite confidence C (RQ3); replaced by fitted weights after `calibrate`
-    retrieval: 0.25      # R: reranker relevance of the retrieved passages
-    similarity: 0.25     # S: semantic similarity answer <-> passages
-    faithfulness: 0.25   # F: RAGAS faithfulness = share of claims verified against the passages
-    relevancy: 0.25      # AR: RAGAS answer relevancy = question <-> questions generated from the answer
-  relevancy: llm         # llm (RAGAS method, 1 extra LLM call) | embedding (question-answer cosine, no LLM)
-  threshold: 0.60        # tau: below it the system abstains
-  flag_band: 0.0         # >0: answers with tau-band <= C < tau are shown with a low-confidence warning
-                         # (keep 0 for the experiments; flagged answers count as answered)
-  calibration_file: results/calibration.json   # written by `python -m harag calibrate`; overrides weights/threshold
+confidence:                               # C = (RR + SS + F + AR) / 4
+  answer_embedding: passage               # E5 prefix used to embed the answer for semantic similarity
+  relevancy_normalisation: clip           # AR is already 0..1 in RAGAS; clip negatives to 0
 
-calibration:
-  strategy: coverage     # coverage | youden
-  min_coverage: 0.80     # for "coverage": lowest hallucination rate while the gate keeps >= 80% of answers to answerable questions
-
-rq1:                     # claim-level verification study: verifiers compared with the human claim labels
-  verifiers: [nli, llm-generator, llm-judge, lexical]
-
-evaluation:
-  configs: [A, B, C, D]
-  bootstrap_samples: 2000
+annotation:
+  n_queries: 30                           # stratified random sample of the 60 main queries -> 60 response records
+  seed: 42

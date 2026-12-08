@@ -1,3 +1,4 @@
-# Optional: cross-check results with the official RAGAS library (python -m harag ragas -c A)
-ragas>=0.2.6,<0.3
-langchain-openai>=0.2
+# Official RAGAS library back-end (ragas.backend: library). Tested API: single-turn metrics of ragas 0.2-0.3.
+ragas>=0.2.15,<0.4
+langchain-ollama>=0.2
+langchain-core>=0.3

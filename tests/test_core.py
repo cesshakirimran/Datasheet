@@ -1,4 +1,4 @@
-"""Unit tests (no models or internet needed).  Run:  python -m pytest -q"""
+"""Unit and integration tests (no models, Ollama or internet needed).  Run:  python -m pytest -q"""
 from __future__ import annotations
 
 import json
@@ -9,21 +9,22 @@ from pathlib import Path
 
 import numpy as np
 
+from harag import prompts
 from harag.config import load_settings
-from harag.confidence import ConfidenceScorer
-from harag.documents import chunk_document
-from harag.evaluation import claims_study, correctness_study
-from harag.evaluation.calibration import fit_calibration
-from harag.evaluation.metrics import compare, expected_calibration_error, summarize
-from harag.llm import OpenAICompatibleLLM, ResponseCache, parse_json
-from harag.pipeline import RAGSystem, ingest
-from harag.textutils import ABSTAIN_TOKEN, is_abstention, split_sentences, strip_citations
-from harag.verifier import LexicalVerifier
+from harag.confidence import composite, confidence_group, to_unit
+from harag.documents import Document, fixed_token_chunks, get_tokenizer
+from harag.evaluation.analysis import rq1, rq2, rq3
+from harag.evaluation.annotation import stratified_sample
+from harag.llm import DemoLLM, OllamaLLM, ResponseCache, parse_json
+from harag.queries import load_queries, validate_queries
+from harag.sources.zendesk import fetch_help_center, html_to_text
+from harag.textutils import is_abstention, split_sentences, strip_citations
+from harag.verifier import LLMVerifier
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-# ------------------------------------------------------------------ text + documents
+# ------------------------------------------------------------------ text, documents, source
 
 def test_split_sentences_keeps_citations_and_decimals():
     s = split_sentences("The rate is 0.30 EUR per km. [1] In London it is 220 EUR. [1, 2]")
@@ -31,235 +32,246 @@ def test_split_sentences_keeps_citations_and_decimals():
     assert strip_citations(s[1]) == "In London it is 220 EUR."
 
 
-def test_abstention_detection():
-    assert is_abstention(ABSTAIN_TOKEN)
-    assert is_abstention("I don't know based on the context.")
-    assert not is_abstention("Employees get 25 days of leave. [1]")
+def test_not_found_message_is_an_abstention():
+    assert is_abstention(prompts.NOT_FOUND)
+    assert not is_abstention("Click Export and choose RIS. [1]")
 
 
-def test_chunking_tracks_sections():
-    text = "# Policy\n\n## Leave\n\n" + "Word " * 50 + "\n\n## Sick\n\nCall before 10:00."
-    chunks = chunk_document("p.md", text, chunk_size=30, overlap=5)
-    assert {c.section for c in chunks} == {"Leave", "Sick"}
-    assert all(c.text.startswith("[Policy") for c in chunks)
+def test_fixed_token_chunks_have_exact_size_and_overlap():
+    text = "# Exporting records\n" + " ".join(f"word{i}" for i in range(600))
+    tok = get_tokenizer("regex")
+    chunks = fixed_token_chunks(Document("d1", "Exporting", text, "https://x/1"), tok, 256, 50)
+    sizes = [c.n_tokens for c in chunks]
+    assert sizes[:-1] == [256] * (len(sizes) - 1) and sizes[-1] <= 256
+    first, second = chunks[0].text.split(), chunks[1].text.split()
+    assert first[-50:] == second[:50]                      # 50-token overlap
+    assert all(c.url == "https://x/1" and c.title == "Exporting" for c in chunks)
 
 
-def test_code_fences_are_not_headings():
-    text = "# Guide\n\n## Setup\n\n1. Start the agent.\n\n   ```shell\n   # start the ssh-agent\n   eval x\n   ```\n"
-    chunks = chunk_document("g.md", text)
-    assert [c.section for c in chunks] == ["Setup"]
-    assert "Code: # start the ssh-agent ; eval x" in chunks[0].text
+def test_html_to_text_keeps_structure_and_moves_images_to_metadata():
+    html = ("<h2>Export</h2><p>Choose <b>Export</b>.</p><ol><li>Select records</li><li>Click RIS</li></ol>"
+            "<table><tr><td>Format</td><td>Limit</td></tr><tr><td>RIS</td><td>1000</td></tr></table>"
+            "<img src='a.png' alt='Export dialog'><script>x()</script>")
+    text, images = html_to_text(html)
+    assert "## Export" in text and "1. Select records" in text and "| RIS | 1000 |" in text
+    assert "x()" not in text and "a.png" not in text
+    assert images == [{"src": "a.png", "alt": "Export dialog"}]
 
 
-def test_question_set_evidence_is_verbatim_in_official_docs():
-    import importlib.util
+class _FakeResponse:
+    def __init__(self, data, status=200):
+        self._data, self.status_code, self.headers = data, status, {}
 
-    spec = importlib.util.spec_from_file_location("mq", ROOT / "data" / "eval" / "make_questions.py")
-    mq = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mq)
-    assert mq.validate() == []
-    assert sum(q[4] == "unanswerable" for q in mq.QUESTIONS) >= 20
+    def json(self):
+        return self._data
 
-
-# ------------------------------------------------------------------ verification + confidence
-
-def test_lexical_verifier_catches_wrong_number():
-    ctx = ["Employees may carry over a maximum of 5 unused leave days. Bereavement leave is 3 days."]
-    v = LexicalVerifier().verify(["Employees may carry over a maximum of 8 unused leave days.",
-                                  "Employees may carry over a maximum of 5 unused leave days."], ctx)
-    assert [c.label for c in v.claims] == ["unsupported", "supported"]
-    assert v.faithfulness == 0.5
+    def raise_for_status(self):
+        pass
 
 
-def test_confidence_weighted_and_logistic(tmp_path):
-    sc = ConfidenceScorer({"method": "weighted", "threshold": 0.6, "flag_band": 0.1,
-                           "weights": {"retrieval": 1, "similarity": 1, "faithfulness": 2, "relevancy": 0}})
-    assert abs(sc.combine(retrieval=0.4, similarity=0.4, faithfulness=1.0, relevancy=0.0) - 0.7) < 1e-9
-    assert sc.decide(0.65) == "answer" and sc.decide(0.55) == "flag" and sc.decide(0.3) == "abstain"
-    cal = {"weights": {"retrieval": 0.2, "similarity": 0.2, "faithfulness": 0.4, "relevancy": 0.2},
-           "logistic": {"intercept": -2.0, "coef": {"retrieval": 1.0, "similarity": 1.0, "faithfulness": 3.0,
-                                                    "relevancy": 0.5}},
-           "threshold_weighted": 0.5, "threshold_logistic": 0.7}
-    p = tmp_path / "cal.json"
-    p.write_text(json.dumps(cal))
-    lg = ConfidenceScorer({"method": "logistic"}, p)
-    assert lg.threshold == 0.7
-    assert abs(lg.combine(retrieval=1, similarity=1, faithfulness=1, relevancy=0) - 1 / (1 + np.exp(-3.0))) < 1e-9
-    # a calibration file from the older 3-component version is ignored
-    old = tmp_path / "old.json"
-    old.write_text(json.dumps({"weights": {"retrieval": 0.5, "similarity": 0.5, "faithfulness": 0}}))
-    assert ConfidenceScorer({"method": "weighted"}, old).source == "config"
+class _FakeSession:
+    def __init__(self):
+        self.headers = {}
+        base = "https://hc.example/api/v2/help_center/en-us"
+        art = lambda i, **kw: {"id": i, "title": f"Article {i}", "html_url": f"https://hc.example/a/{i}",  # noqa: E731
+                               "body": f"<p>Body of article {i}.</p>", "section_id": 10, "draft": False,
+                               "outdated": False, "label_names": [], "updated_at": "2026-01-01", **kw}
+        self.pages = {
+            f"{base}/categories.json": {"categories": [{"id": 1, "name": "Search"}], "next_page": None},
+            f"{base}/sections.json": {"sections": [{"id": 10, "name": "Basics", "category_id": 1}], "next_page": None},
+            f"{base}/articles.json": {"articles": [art(1), art(2, draft=True)], "next_page": f"{base}/articles.json?page=2"},
+            f"{base}/articles.json?page=2": {"articles": [art(3), art(4, outdated=True)], "next_page": None},
+        }
+
+    def get(self, url, params=None, timeout=None):
+        return _FakeResponse(self.pages[url.split("&per_page")[0].replace("?per_page=100", "")])
 
 
-# ------------------------------------------------------------------ LLM client against a mock server
+def test_fetch_help_center_follows_pages_and_skips_drafts(tmp_path):
+    info = fetch_help_center("https://hc.example", tmp_path, delay=0, session=_FakeSession())
+    rows = [json.loads(line) for line in (tmp_path / "articles.jsonl").read_text().splitlines()]
+    assert [r["doc_id"] for r in rows] == ["wos-1", "wos-3"]
+    assert rows[0]["category"] == "Search" and rows[0]["section"] == "Basics"
+    assert info["skipped"]["draft"] == 1 and info["skipped"]["outdated"] == 1
 
-class _Handler(BaseHTTPRequestHandler):
-    requests: list = []
+
+# ------------------------------------------------------------------ LLM client (mock Ollama server)
+
+class _Ollama(BaseHTTPRequestHandler):
+    payloads: list = []
 
     def do_POST(self):  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        _Handler.requests.append(body)
-        if "response_format" in body and body.get("model") == "no-json-mode":
-            self.send_response(400)
-            self.end_headers()
-            self.wfile.write(b'{"error": "response_format not supported"}')
-            return
-        reply = {"choices": [{"message": {"content": '```json\n{"claims": ["a", "b"]}\n```'}}],
-                 "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
-        data = json.dumps(reply).encode()
+        _Ollama.payloads.append(body)
+        content = '{"verdicts": [{"id": 1, "label": "supported"}]}' if body.get("format") == "json" else "An answer. [1]"
+        out = json.dumps({"message": {"content": content}, "prompt_eval_count": 3900, "eval_count": 7}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(out)
 
     def log_message(self, *a):
         pass
 
 
-def test_openai_compatible_client_caching_and_json_fallback(tmp_path):
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_port}/v1"
+def test_ollama_client_sends_options_caches_and_warns(tmp_path):
+    srv = HTTPServer(("127.0.0.1", 0), _Ollama)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        cache = ResponseCache(tmp_path / "c.sqlite")
-        llm = OpenAICompatibleLLM(base, "m1", api_key="k", cache=cache)
-        msgs = [{"role": "user", "content": "hi"}]
-        assert llm.chat_json(msgs) == {"claims": ["a", "b"]}
-        assert _Handler.requests[-1]["response_format"] == {"type": "json_object"}
-        assert llm.stats.calls == 1 and llm.stats.prompt_tokens == 11
-        n = len(_Handler.requests)
-        llm.chat_json(msgs)  # second identical call -> cache
-        assert len(_Handler.requests) == n and llm.stats.cached_calls == 1
-        # endpoint without JSON mode: client retries without response_format
-        llm2 = OpenAICompatibleLLM(base, "no-json-mode", cache=ResponseCache(None))
-        assert llm2.chat_json(msgs) == {"claims": ["a", "b"]}
-        assert "response_format" not in _Handler.requests[-1]
+        llm = OllamaLLM(f"http://127.0.0.1:{srv.server_port}/v1", "qwen2.5:7b-instruct-q4_K_M", seed=7, num_ctx=4096,
+                        max_tokens_by_task={"generate": 400}, cache=ResponseCache(tmp_path / "c.sqlite"))
+        msgs = [{"role": "user", "content": "q"}]
+        assert llm.chat(msgs, task="generate") == "An answer. [1]"
+        assert llm.chat(msgs, task="generate") == "An answer. [1]"        # second call from the cache
+        assert llm.chat_json(msgs, task="verify_claims", max_tokens=50)["verdicts"][0]["label"] == "supported"
     finally:
-        server.shutdown()
+        srv.shutdown()
+    p = _Ollama.payloads
+    assert len(p) == 2 and p[0]["options"] == {"temperature": 0.0, "seed": 7, "num_ctx": 4096, "num_predict": 400}
+    assert p[1]["format"] == "json" and p[1]["options"]["num_predict"] == 50
+    assert llm.stats.calls == 2 and llm.stats.cached_calls == 1 and llm.stats.prompt_tokens == 3 * 3900
+    assert llm.by_task["generate"].context_warnings == 2                  # 3900 + 400 > 4096
 
 
-def test_parse_json_tolerates_prose():
-    assert parse_json('Sure! {"label": "correct"} hope this helps') == {"label": "correct"}
-    assert parse_json("not json") == {}
+def test_parse_json_tolerates_fences():
+    assert parse_json('```json\n{"claims": ["a"]}\n```') == {"claims": ["a"]}
+    assert parse_json("Sure! {\"x\": 1} hope this helps") == {"x": 1}
 
 
-# ------------------------------------------------------------------ pipeline (offline profile)
+def test_llm_verifier_treats_missing_verdicts_as_unsupported():
+    class Fake(DemoLLM):
+        def chat(self, messages, **kw):
+            return json.dumps({"verdicts": [{"id": 1, "label": "Supported"}, {"id": 3, "label": "contradicted"}]})
 
-def _offline_settings(tmp_path):
+    v = LLMVerifier(Fake()).verify(["a", "b", "c"], ["ctx"])
+    assert [c.label for c in v.claims] == ["supported", "unsupported", "contradicted"]
+    assert v.parse_failed and v.detected and [c.claim_id for c in v.claims] == ["c1", "c2", "c3"]
+
+
+# ------------------------------------------------------------------ confidence
+
+def test_confidence_formula_and_groups():
+    assert to_unit(-1) == 0 and to_unit(1) == 1 and to_unit(0.5) == 0.75
+    assert composite({"RR": 0.8, "SS": 0.6, "F": 1.0, "AR": 0.6}) == 0.75
+    assert composite({"RR": 0.8, "SS": 0.6, "F": None, "AR": 0.6}) is None
+    assert composite({"RR": 0.8, "SS": 0.6, "F": 1.0, "AR": 0.6}, ("RR", "SS", "AR")) == np.mean([0.8, 0.6, 0.6])
+    assert [confidence_group(x) for x in (0.0, 0.33, 0.331, 0.66, 0.661, 1.0)] == \
+           ["low", "low", "medium", "medium", "high", "high"]
+
+
+# ------------------------------------------------------------------ queries and sampling
+
+def test_query_validation_finds_problems():
+    good = {"query_id": "Q01", "split": "main", "query_type": "factual", "query": "How?", "reference_answer": "So.",
+            "source_urls": ["https://hc.example/a/1"], "information_points": ["So."], "notes": ""}
+    bad = dict(good, query_id="Q01", query_type="opinion", information_points=[], source_urls=["elsewhere"])
+    errors, _ = validate_queries([good, bad], "https://hc.example", strict_counts=False)
+    text = " ".join(errors)
+    assert "used 2 times" in text and "query_type" in text and "information_points" in text and "not a URL" in text
+
+
+def test_example_queries_are_valid():
+    qs = load_queries(ROOT / "examples/github_docs/queries.csv")
+    errors, _ = validate_queries(qs, "https://docs.github.com")
+    assert not errors
+
+
+def test_stratified_sample_is_proportional_and_reproducible():
+    qs = [{"query_id": f"Q{i:02d}", "query_type": t} for i, t in enumerate(["factual"] * 30 + ["procedural"] * 20 +
+                                                                        ["multi_document"] * 10)]
+    s1, s2 = stratified_sample(qs, 30, 42), stratified_sample(qs, 30, 42)
+    assert s1 == s2
+    counts = {t: sum(q["query_type"] == t for q in s1) for t in ("factual", "procedural", "multi_document")}
+    assert counts == {"factual": 15, "procedural": 10, "multi_document": 5}
+
+
+# ------------------------------------------------------------------ analysis formulas
+
+def _labels():
+    recs = {"R1": {"query_id": "q1", "pipeline": "baseline", "query_type": "factual", "correct": 0},
+            "R2": {"query_id": "q1", "pipeline": "hallucination_aware", "query_type": "factual", "correct": 1},
+            "R3": {"query_id": "q2", "pipeline": "baseline", "query_type": "procedural", "correct": 1},
+            "R4": {"query_id": "q2", "pipeline": "hallucination_aware", "query_type": "procedural", "correct": 0}}
+    claims = {  # system vs human on the baseline (initial) responses
+        "R1-C1": {"record_id": "R1", "system_claim_id": "c1", "system_label": "unsupported", "human_label": "contradicted"},
+        "R1-C2": {"record_id": "R1", "system_claim_id": "c2", "system_label": "supported", "human_label": "unsupported"},
+        "R3-C1": {"record_id": "R3", "system_claim_id": "c1", "system_label": "contradicted", "human_label": "supported"},
+        "R3-C2": {"record_id": "R3", "system_claim_id": "c2", "system_label": "supported", "human_label": "supported"},
+        "R2-C1": {"record_id": "R2", "system_claim_id": "r1", "system_label": "supported", "human_label": "supported"},
+        "R4-C1": {"record_id": "R4", "system_claim_id": "c1", "system_label": "contradicted", "human_label": "supported"},
+        "R4-C2": {"record_id": "R4", "system_claim_id": "c2", "system_label": "supported", "human_label": "supported"},
+    }
+    points = {"R1-P1": {"record_id": "R1", "covered": 1}, "R1-P2": {"record_id": "R1", "covered": 0},
+              "R2-P1": {"record_id": "R2", "covered": 1}, "R2-P2": {"record_id": "R2", "covered": 1},
+              "R3-P1": {"record_id": "R3", "covered": 1}, "R4-P1": {"record_id": "R4", "covered": 1}}
+    return {"records": recs, "claims": claims, "points": points,
+            "key": {"sampled_query_ids": ["q1", "q2"], "seed": 1, "n_queries": 2, "by_type": {}}}
+
+
+def test_rq1_precision_recall_f1():
+    r = rq1(_labels())
+    assert r["n_claims"] == 4 and r["confusion_binary"] == {"tp": 1, "fp": 1, "fn": 1, "tn": 1}
+    assert r["precision"] == 0.5 and r["recall"] == 0.5 and r["f1"] == 0.5
+    assert r["duplicate_label_consistency"] == {"pairs": 2, "identical": 2}   # q2 c1/c2 labelled twice
+
+
+def _record(qid, c, ind):
+    return {"query_id": qid, "query_type": "factual", "baseline": {"ragas": {"F": 0.5, "AR": 0.6}},
+            "hallucination_aware": {"ragas": {"F": 1.0, "AR": 0.7}, "hallucination_detected": True,
+                                    "repair_attempted": True, "post_repair_verification": {"detected": False},
+                                    "final_is_not_found": False, "confidence": {"C": c, **ind}},
+            "timings": {}, "usage": {}, "latency": {"baseline_s": 1, "hallucination_aware_s": 2}}
+
+
+def test_rq2_rates_and_rq3_ablation():
+    labels = _labels()
+    records = [_record("q1", 0.8, {"RR": 0.9, "SS": 0.8, "F": 0.7, "AR": 0.8}),
+               _record("q2", 0.4, {"RR": 0.2, "SS": 0.5, "F": 0.6, "AR": 0.3})]
+    r2 = rq2(records, labels)
+    hb, hh = r2["human"]["baseline"], r2["human"]["hallucination_aware"]
+    assert hb["HR"] == 50.0 and hh["HR"] == 0.0 and r2["human"]["HR_reduction_pp"] == 50.0
+    assert hb["AC"] == 100 * 2 / 3 and hh["AC"] == 100.0
+    assert r2["ragas"]["all_main"]["baseline"]["F"] == 0.5 and r2["ragas"]["all_main"]["hallucination_aware"]["F"] == 1.0
+    r3 = rq3(records, labels)
+    assert r3["n"] == 2 and r3["AUROC"] == 1.0
+    f_row = next(a for a in r3["ablation"] if a["removed"] == "F")
+    assert f_row["AUROC"] == 1.0 and f_row["delta_AUROC"] == 0.0
+    assert {g["group"]: g["n"] for g in r3["reliability"]} == {"low": 0, "medium": 1, "high": 1}
+
+
+# ------------------------------------------------------------------ end to end (offline profile)
+
+def test_offline_end_to_end(tmp_path):
+    from harag.cli import main
+
+    cfg = tmp_path / "config.offline.yaml"
+    text = (ROOT / "config.offline.yaml").read_text()
+    for key in ("index_dir", "results_dir", "cache_path"):
+        text = "\n".join(f"{key}: {tmp_path / key}" if line.startswith(f"{key}:") else line for line in text.splitlines())
     shutil.copy(ROOT / "config.yaml", tmp_path / "config.yaml")
-    shutil.copy(ROOT / "config.offline.yaml", tmp_path / "config.offline.yaml")
-    shutil.copytree(ROOT / "data" / "corpus", tmp_path / "data" / "corpus")
-    shutil.copytree(ROOT / "data" / "eval", tmp_path / "data" / "eval")
-    return load_settings(tmp_path / "config.offline.yaml")
-
-
-def test_pipeline_detects_and_repairs_injected_hallucinations(tmp_path):
-    settings = _offline_settings(tmp_path)
-    info = ingest(settings)
-    assert info["documents"] == 53
-    rag = RAGSystem(settings)
-    questions = [json.loads(l) for l in (tmp_path / "data" / "eval" / "questions.jsonl").open(encoding="utf-8")]
-    checked = 0
-    for q in questions[:60]:
-        a = rag.answer(q["question"], "A")
-        assert a.llm_calls == 1  # analysis-only work (verification, relevancy) is not counted for the baseline
-        if not a.hallucination_detected:
-            continue
-        b = rag.answer(q["question"], "B")
-        assert b.repaired and b.llm_calls >= 2
-        assert b.model_abstained or b.verification["faithfulness"] == 1.0  # repair keeps only supported claims
-        assert set(b.signals) == {"retrieval", "similarity", "faithfulness", "relevancy", "confidence"}
-        checked += 1
-    assert checked >= 3  # the demo LLM injects errors into roughly a third of the answers
-
-
-# ------------------------------------------------------------------ metrics + calibration
-
-def _row(qid, cfg, answered, halluc, answerable=True, conf=0.5, faith=1.0):
-    return {"question_id": qid, "config": cfg, "answered": answered, "answerable": answerable,
-            "model_abstained": not answered, "decision": "answer" if answered else "abstain", "repaired": False,
-            "judge": {"hallucinated": halluc if answered else None, "faithfulness": faith if answered else None,
-                      "relevancy": 0.8 if answered else None, "correctness_score": 1.0 if answered and not halluc else 0.0},
-            "signals": {"confidence": conf, "retrieval": conf, "similarity": conf, "faithfulness": faith,
-                        "relevancy": conf},
-            "latency_s": 1.0, "llm_calls": 1, "prompt_tokens": 10, "completion_tokens": 5}
-
-
-def test_summarize_and_compare():
-    a = [_row("q1", "A", True, True, conf=0.2, faith=0.5), _row("q2", "A", True, False, conf=0.9),
-         _row("q3", "A", True, True, answerable=False, conf=0.3, faith=0.0)]
-    d = [_row("q1", "D", False, None), _row("q2", "D", True, False, conf=0.9), _row("q3", "D", False, None, answerable=False)]
-    sa, sd = summarize(a), summarize(d)
-    assert abs(sa["hallucination_rate"] - 2 / 3) < 1e-9 and sd["hallucination_rate"] == 0
-    assert sd["unanswerable_abstention"] == 1.0 and sa["auroc_confidence"] == 1.0
-    c = compare(a, d, n_boot=200)
-    assert c["fixed"] == 2 and c["introduced"] == 0 and c["hallucination_reduction"] == 1.0
-
-
-def test_calibration_learns_faithfulness_weight():
-    rng = np.random.default_rng(0)
-    rows = []
-    for i in range(80):
-        halluc = bool(i % 3 == 0)
-        f = float(rng.uniform(0, 0.5) if halluc else rng.uniform(0.6, 1.0))
-        r = _row(f"q{i}", "A", True, halluc, faith=f, conf=0.5)
-        r["signals"]["retrieval"] = float(rng.uniform())  # pure noise
-        rows.append(r)
-    cal = fit_calibration(rows, "coverage", 0.8)
-    assert cal["weights"]["faithfulness"] > cal["weights"]["retrieval"]
-    assert cal["auroc_fit"]["faithfulness"] > 0.95
-    assert 0 < cal["threshold_weighted"] < 1
-
-
-def test_ece_perfect_calibration_is_zero():
-    assert expected_calibration_error([1.0, 1.0, 0.0], [1, 1, 0]) == 0.0
-
-
-# ------------------------------------------------------------------ RQ1 and RQ3 studies
-
-def test_rq1_claim_study_scores_verifiers_against_human_labels(tmp_path):
-    ctx = ["Recovery codes: if you've used all 16 recovery codes, you can generate another list of codes."]
-    items = [
-        {"claim_id": "c1", "answer_id": "a1", "question_id": "q1", "source": "baseline draft", "question": "q",
-         "answer": "x", "claim": "You can generate another list of codes after using all 16 recovery codes.", "contexts": ctx},
-        {"claim_id": "c2", "answer_id": "a1", "question_id": "q1", "source": "baseline draft", "question": "q",
-         "answer": "x", "claim": "You get 20 recovery codes.", "contexts": ctx},
-        {"claim_id": "c3", "answer_id": "a2", "question_id": "q2", "source": "baseline draft", "question": "q",
-         "answer": "y", "claim": "Contractors can request extra recovery codes from GitHub Support.", "contexts": ctx},
-        {"claim_id": "c4", "answer_id": "a2", "question_id": "q2", "source": "baseline draft", "question": "q",
-         "answer": "y", "claim": "You can generate another list of recovery codes.", "contexts": ctx},
-    ]
-    manifest = tmp_path / "m.jsonl"
-    manifest.write_text("\n".join(json.dumps(i) for i in items), encoding="utf-8")
-    labels = tmp_path / "labels.csv"
-    labels.write_text("claim_id,human_label\nc1,supported\nc2,contradicted\nc3,unsupported\nc4,supported\n",
-                      encoding="utf-8")
-    s = claims_study.evaluate(manifest, [labels], {"lexical": LexicalVerifier()}, tmp_path / "out", n_boot=50)
-    b = s["verifiers"]["lexical"]["binary"]
-    assert (b["tp"], b["fp"], b["fn"], b["tn"]) == (2, 0, 0, 2) and b["f1"] == 1.0
-    assert s["verifiers"]["lexical"]["answer_level"]["n"] == 2
-    assert (tmp_path / "out" / "rq1_report.md").exists()
-
-
-def test_rq3_correctness_study_finds_the_informative_component(tmp_path):
-    rng = np.random.default_rng(1)
-    items, rows = [], ["item_id,human_correctness"]
-    for i in range(120):
-        correct = i % 2 == 0
-        sig = {"retrieval": float(rng.uniform()), "similarity": float(rng.uniform()),
-               "faithfulness": float(np.clip(rng.normal(0.8 if correct else 0.4, 0.15), 0, 1)),
-               "relevancy": float(rng.uniform())}
-        sig["confidence"] = float(np.mean(list(sig.values())))
-        items.append({"item_id": f"i{i}", "question_id": f"q{i}", "configs": ["A"], "answerable": True,
-                      "signals": sig, "judge_correctness": "correct" if correct else "incorrect"})
-        rows.append(f"i{i},{'correct' if correct else 'incorrect'}")
-    manifest = tmp_path / "m.jsonl"
-    manifest.write_text("\n".join(json.dumps(i) for i in items), encoding="utf-8")
-    labels = tmp_path / "labels.csv"
-    labels.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    s = correctness_study.evaluate(manifest, [labels], tmp_path / "out", n_boot=100, repeats=2)
-    assert s["discrimination"]["faithfulness"]["auroc"] > 0.9
-    assert s["component_ranking_by_contribution"][0] == "faithfulness"
-    assert s["judge_vs_human"]["kappa_3class"] == 1.0
-    json.loads((tmp_path / "out" / "rq3_summary.json").read_text())  # strict JSON
+    text = text.replace("examples/", f"{ROOT}/examples/")
+    cfg.write_text(text)
+    a = ["--config", str(cfg)]
+    main(a + ["ingest"])
+    main(a + ["pilot", "--limit", "3"])
+    main(a + ["run"])
+    main(a + ["annotation-export", "--n", "12"])
+    main(a + ["synthetic-labels"])
+    main(a + ["analyse"])
+    res = tmp_path / "results_dir"
+    records = [json.loads(x) for x in (res / "main/records.jsonl").read_text().splitlines()]
+    assert len(records) == 60
+    for r in records:
+        ha = r["hallucination_aware"]
+        assert r["baseline"]["final_answer"] == r["initial_answer"]
+        if not ha["repair_attempted"]:
+            assert ha["final_answer"] == r["initial_answer"] and r["baseline"]["ragas"]["reused_from_ha"]
+        assert ha["confidence"]["C"] is None or 0 <= ha["confidence"]["C"] <= 1
+        assert len(r["retrieved"]) == 5
+    out = json.loads((res / "analysis/results.json").read_text())
+    assert out["rq3"]["n"] == 12 and len(out["rq3"]["ablation"]) == 4
+    report = (res / "analysis/report.md").read_text()
+    assert "SYNTHETIC" in report and "RQ1" in report and "HR reduction" in report
+    key = json.loads((res / "annotation/annotation_key.json").read_text())
+    assert len(key["records"]) == 24 and {r["pipeline"] for r in key["records"].values()} == {"baseline", "hallucination_aware"}
+    assert (res / "pilot/pilot_report.md").exists()

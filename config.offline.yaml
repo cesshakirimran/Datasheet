@@ -1,41 +1,42 @@
-# Offline smoke-test profile: no LLM, no model downloads, no internet.
+# Offline example profile: no Ollama, no model downloads, no internet. Tests that every step and the analysis work.
 #
 #   python -m harag --config config.offline.yaml ingest
-#   python -m harag --config config.offline.yaml evaluate
+#   python -m harag --config config.offline.yaml pilot
+#   python -m harag --config config.offline.yaml run
 #
-# Uses a deterministic extractive "demo" LLM that deliberately injects hallucinations
-# into some answers, TF-IDF embeddings and a lexical claim verifier. It exists to test
-# that the whole pipeline, metrics and plots work. Do NOT report its numbers in the thesis:
-# real results come from config.yaml with real models.
+# Uses the GitHub Docs example corpus (CC BY 4.0) instead of the Web of Science Help Center, a deterministic
+# extractive "demo" LLM that injects false details into some answers on purpose, TF-IDF embeddings, a NumPy
+# vector store and a lexical claim verifier. Do NOT report its numbers in the thesis.
 
 inherit: config.yaml
 
+source:
+  base_url: https://docs.github.com
+
+corpus: examples/github_docs/corpus
+sources_csv: examples/github_docs/corpus_sources.csv
+queries_file: examples/github_docs/queries.csv
 index_dir: data/index_offline
 results_dir: results_offline
 cache_path: .cache/llm_cache_offline.sqlite
 
+chunking:
+  tokenizer: regex                        # approximate token count (no Hugging Face download)
+
 embeddings:
   provider: tfidf
 
-reranker:
-  provider: none
+vector_store:
+  provider: numpy
 
 llm:
   provider: demo
   model: demo-extractive
-  hallucination_rate: 0.35   # share of answers into which the demo LLM injects a false detail
-
-judge:
-  provider: demo
-  model: demo-judge
+  hallucination_rate: 0.35
 
 verification:
   method: lexical
   claim_extraction: sentences
 
-confidence:
-  calibration_file: results_offline/calibration.json
-  relevancy: llm
-
-rq1:
-  verifiers: [lexical, llm-judge]
+ragas:
+  backend: builtin

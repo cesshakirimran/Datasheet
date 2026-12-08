@@ -1,4 +1,7 @@
-# Full installation (Python 3.10 or newer)
+# Full installation for the thesis configuration (Python 3.10-3.12)
 -r requirements-core.txt
-sentence-transformers>=3.0   # embeddings, reranker and NLI verifier (installs PyTorch)
-streamlit>=1.36              # demo UI
+-r requirements-ragas.txt
+sentence-transformers>=3.0   # E5-base-v2 embeddings + tokenizer (installs PyTorch and transformers)
+chromadb>=0.5                # vector database (HNSW, cosine)
+streamlit>=1.36              # end-user interface
+psutil>=5.9                  # records RAM for the hardware disclosure

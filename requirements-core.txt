@@ -1,10 +1,13 @@
-# Core dependencies: enough for the offline profile, evaluation, reports and tests
+# Core dependencies: enough for the offline example profile, the analysis, reports and tests
 numpy>=1.24
 pandas>=2.0
 scipy>=1.10
 scikit-learn>=1.3
 matplotlib>=3.7
 PyYAML>=6.0
-pypdf>=4.0
-python-docx>=1.1
+requests>=2.31        # Zendesk Help Center API
+beautifulsoup4>=4.12  # article HTML -> text
+openpyxl>=3.1         # query template and annotation workbook (Microsoft Excel)
+pypdf>=4.0            # optional local PDF documents
+python-docx>=1.1      # optional local Word documents
 pytest>=8.0

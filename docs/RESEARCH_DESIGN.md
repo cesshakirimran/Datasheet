@@ -1,155 +1,116 @@
-# Research design: how the project answers the research questions
+# Research design: methodology → code → command
 
-**Topic:** Design and Evaluation of a Hallucination-Aware Retrieval-Augmented Knowledge Base System for
-Enterprise Knowledge Management · Business Informatics MSc, Széchenyi István University · Supervisor: Erdős Ferenc
+This file maps each part of the Chapter 4 methodology ("recommended configuration") to the code that implements it,
+so the thesis text, the repository and the results stay consistent. Section numbers follow the configuration
+document.
 
-**Main research question.** How does the incorporation of hallucination detection, verification, repair and
-confidence-scoring mechanisms into a RAG pipeline affect the reliability of question answering over an
-enterprise help-centre corpus compared with a baseline RAG pipeline?
+## Main research question
 
-| | Research question | Reference (ground truth) | Commands | Report |
-| --- | --- | --- | --- | --- |
-| RQ1 | How accurately does claim-level context-grounded verification identify claims that are unsupported by or contradict the retrieved context, compared with human-generated labels? | Human claim labels | `rq1-export` → label → `rq1-eval` | `results/rq1/rq1_report.md` |
-| RQ2 | How does the hallucination-aware pipeline compare with the baseline in faithfulness, answer relevance, hallucination rate and answer coverage? | LLM judge (validated against the human labels of RQ1 and RQ3) | `calibrate` → `evaluate` | `results/test/report.md` |
-| RQ3 | How effectively does a composite confidence score (retrieval relevance, semantic similarity, RAGAS faithfulness and answer relevancy) predict human-judged correctness, and which components contribute most? | Human correctness labels against official reference answers | `rq3-export` → label → `rq3-eval` | `results/rq3/rq3_report.md` |
+How can a hallucination-aware RAG system detect, mitigate and signal hallucinations in answers drawn from an
+enterprise knowledge base, compared with a baseline RAG system?
 
-## Shared setup
+Answered by comparing two pipelines that share retrieval and the initial answer (`harag/pipeline.py`), on 60 main
+queries, with 30 of them annotated by hand.
 
-**Corpus.** 53 articles of the official GitHub help centre (GitHub Docs, CC BY 4.0) on two-factor
-authentication, passkeys, account security, access tokens, SSH, commit signing, billing and account
-settings: about 40,000 words in 437 chunks. The articles are built reproducibly from a pinned commit of
-the github/docs repository (`tools/build_github_docs_corpus.py`, `data/corpus_sources.csv`).
+## 4.2 Knowledge base
 
-**Questions.** 137 questions in `data/eval/questions.jsonl`:
-
-| Type | Count | Reference |
-| --- | --- | --- |
-| Answerable, one passage | 102 | Reference answer + verbatim evidence quote(s) from the official article |
-| Answerable, two passages or articles | 10 | Reference answer + evidence from each passage |
-| Unanswerable (mostly near misses, e.g. prices, limits the docs do not state) | 25 | "Not answered by the official documentation" |
-
-Every third question of each type is in the **calibration split** (45 questions, used only to fit the
-confidence score); the other 92 form the **test split** used for all three RQs. Every evidence quote is checked
-automatically against the corpus.
-
-**System.** One retriever (bge embeddings + cross-encoder reranker), one generator prompt and fixed models
-for all configurations. Configurations:
-
-| Config | Detection + verification | Repair | Confidence gate |
-| --- | --- | --- | --- |
-| A Baseline RAG | – | – | – |
-| B | ✓ | ✓ | – |
-| C | ✓ (feeds the score) | – | ✓ |
-| D Hallucination-aware RAG | ✓ | ✓ | ✓ |
-
-- **Detection**: an LLM splits the draft answer into atomic claims; the verifier labels each claim supported,
-  unsupported or contradicted against the retrieved passages. A draft with at least one non-supported claim is
-  a detected hallucination.
-- **Repair**: the generator rewrites the answer using only supported information, or abstains; the result is
-  verified again.
-- **Confidence scoring**: C combines R (mean reranker relevance of the top passages), S (answer–passage
-  embedding similarity), F (RAGAS faithfulness = supported claims / claims) and AR (RAGAS answer relevancy =
-  similarity between the question and questions generated from the answer). Weights and the abstain threshold
-  τ are fitted on the calibration split (`calibrate`).
-
-## RQ1 – Verification accuracy against human labels
-
-**Items.** Every claim of the test-split answers: all claims of the baseline drafts (config A) and of the
-repaired answers (config B, where a repair happened), each with the passages retrieved for its answer.
-Duplicates within a question are labelled once.
-
-**Labelling** (blind: annotators never see a verifier's verdict):
-
-| Label | Rule | Example (context says "If you've used all 16 recovery codes, you can generate another list") |
-| --- | --- | --- |
-| supported | The passages state the claim or it follows directly | "After using all recovery codes you can generate new ones." |
-| contradicted | The passages say something incompatible | "You get 20 recovery codes." |
-| unsupported | The passages do not contain enough information, even if the claim may be true in general | "GitHub Support can send you new recovery codes." |
-| unclear | Cannot decide (excluded from the analysis) | |
-
-Judge the claim only against the shown passages, not against your own knowledge of GitHub. A second
-annotator labels at least 20–30% of the claims for inter-annotator agreement (Cohen's κ).
-
-**Compared verifiers** (same claims, same passages): NLI cross-encoder (DeBERTa-v3), LLM-as-a-judge with the
-generator model, LLM-as-a-judge with the judge model, lexical-overlap baseline.
-
-**Metrics.** Positive class = not supported. Precision, recall, F1 (bootstrap 95% CI), specificity, balanced
-accuracy, Cohen's κ, MCC; 3-class confusion matrix and macro-F1 (does the verifier separate *unsupported* from
-*contradicted*?); answer-level detection (answer flagged if any claim is not supported); ROC/PR curves and
-AUROC for the NLI entailment score (threshold choice).
-
-## RQ2 – Baseline vs hallucination-aware RAG
-
-All four configurations answer the 92 test questions. The LLM judge (a different, stronger model than the
-generator) grades the answer each configuration produced before the gate.
-
-| Metric | Definition |
+| Decision | Implementation |
 | --- | --- |
-| Faithfulness | RAGAS faithfulness of shown answers |
-| Answer relevance | RAGAS answer relevancy of shown answers |
-| Hallucination rate | shown answers with ≥ 1 unsupported claim / all questions; also among shown answers only |
-| Hallucination reduction | (rate A − rate X) / rate A |
-| Answer coverage | answerable questions that receive an answer |
-| Also reported | accuracy vs reference, abstention on unanswerable questions, detected and repaired shares, latency, LLM calls, tokens |
+| Web of Science Help Center (Zendesk) | `harag/sources/zendesk.py`: Help Center API (`/api/v2/help_center/{locale}/articles.json`, paged, 429/5xx retry, polite delay). `python -m harag fetch` |
+| Requests + BeautifulSoup | `requests` session; `html_to_text` keeps headings, lists, tables and code as text |
+| Title + URL metadata | every article and chunk carries `title`, `url` (Zendesk `html_url`), category, section, `updated_at` |
+| Images as metadata only | image `src`/`alt` stored in `images`, removed from the text; never embedded |
+| Drafts / outdated articles | skipped by default and counted in `fetch_meta.json` |
 
-**Statistics.** Paired by question against A: McNemar exact test (hallucinated yes/no), bootstrap 95% CI of
-the difference in hallucination rate, Wilcoxon signed-rank test on faithfulness. B and C isolate the effect of
-repair and of the gate. The judge's reliability is reported from RQ1 (judge as a verifier vs human claim
-labels) and RQ3 (judge correctness vs human correctness).
+Record in the thesis: download date, number of articles and chunks (`data/wos/fetch_meta.json`,
+`data/index/corpus_stats.json`).
 
-## RQ3 – Confidence score vs human-judged correctness
+## 4.3 System configuration
 
-**Items.** The answers the gate has to judge: pre-gate answers of configs A and B on the test split (answers
-where the model itself abstained are excluded; identical answers are labelled once).
+| Decision | Setting (`config.yaml`) | Code |
+| --- | --- | --- |
+| Fixed-length chunks, 256 tokens, 50 overlap | `chunking` | `documents.fixed_token_chunks`, tokens counted with the E5 tokenizer |
+| E5-base-v2, 768-d, CPU, `query:`/`passage:` prefixes | `embeddings` | `embeddings.SentenceTransformerEmbedder` |
+| ChromaDB, HNSW defaults, cosine distance | `vector_store` | `vectorstore.ChromaStore` (similarity = 1 − distance) |
+| Dense retrieval, top-k = 5, no reranking | `retrieval.top_k: 5` | `HallucinationAwareRAG.retrieve` |
+| Qwen2.5-7B-Instruct Q4_K_M via Ollama | `llm` | `llm.OllamaLLM` (native `/api/chat`) |
+| Temperature 0, fixed seed, num_ctx 4096, 400 answer tokens, sequential | `llm.temperature/seed/num_ctx/max_tokens` | options sent on every call; queries run one after another |
+| Same LLM for generation, extraction, verification, repair, RAGAS | one `llm` block | one client object shared by all steps |
+| Simple evidence-based prompt | – | `prompts.GENERATE_*` |
+| Streamlit UI for end users only | – | `app.py` (answer, sources, confidence, optional indicators) |
 
-**Labelling** (blind to C and its components), against the official reference answer and evidence quotes:
+The Ollama client warns when a prompt plus its output limit may exceed `num_ctx` (Ollama truncates silently);
+the pilot report lists these warnings per LLM task.
 
-| Label | Rule |
+## 4.4 Hallucination detection and mitigation
+
+1. **Claim extraction** – `ClaimExtractor` (LLM, JSON `{"claims": [...]}`), claim IDs `c1, c2, …`.
+2. **Verification** – `LLMVerifier`: all claims of a response in one call, labels supported / unsupported /
+   contradicted against the retrieved context only. A missing or unparseable verdict counts as *unsupported* and
+   the record is marked `parse_failed` (reported in the pilot).
+3. **Generative repair** – one attempt, only if ≥ 1 claim is unsupported or contradicted (`prompts.REPAIR_*`):
+   fix with context evidence or remove; keep supported content.
+4. **Post-repair verification** – one pass on the repaired answer (`verification.post_repair_verification`),
+   recorded but not followed by another repair. The pilot report shows how often it still finds problems, which
+   supports the decision to keep or drop it.
+
+## 4.5 Composite confidence
+
+`harag/confidence.py`:
+
+- RR_raw = mean cos(q, d_i) over the 5 retrieved chunks (E5 vectors from ChromaDB)
+- SS_raw = mean cos(a, d_i), a = final answer embedding (`passage:` prefix, citations removed)
+- RR = (RR_raw + 1) / 2, SS = (SS_raw + 1) / 2
+- F = RAGAS faithfulness, AR = RAGAS answer relevancy (`harag/ragas_metrics.py`, E5 embeddings)
+- C = (RR + SS + F + AR) / 4; missing F or AR → C missing (reported, never averaged over fewer indicators)
+
+RAGAS back-end: `library` (official package, Qwen2.5 via langchain-ollama) is the default. If the pilot shows that
+the library fails with the local model, switch to `builtin`, which implements the same definitions with the same
+model, and report the switch.
+
+## 4.6 Queries and annotation
+
+| Decision | Implementation |
 | --- | --- |
-| correct | Contains the key facts of the reference and nothing contradicting it (extra correct detail is fine) |
-| partially_correct | Some key facts missing or garbled |
-| incorrect | Wrong, contradicts the reference, does not answer, or gives a substantive answer to an unanswerable question |
+| 60 main + 10 separate pilot queries; factual / procedural / multi-document | `queries-template` (Excel with dropdowns), `queries-validate` (counts, types, duplicates, URLs, information points) |
+| Reference answers, source URLs, required information points from official docs | columns of the template; written by the researcher |
+| 30 queries, stratified random by type | `annotation.stratified_sample` (proportional allocation, seed 42) |
+| 60 response records (30 baseline + 30 HA), blind | `annotation-export`: shuffled opaque IDs R01–R60, no pipeline names, labels or scores; key in a separate file |
+| Claim-level labels vs retrieved context, unique claim IDs | sheet *Claims* (`R07-C2`, …) + sheet *Contexts* |
+| Answer-level binary correctness; coverage per information point | sheets *Responses* and *Coverage* |
+| Single annotator, Microsoft Excel | dropdown validation; `annotation-import` checks completeness |
 
-Main analysis counts *partially correct* as not correct (`--partial incorrect`); sensitivity analyses with
-`--partial correct` and `--partial exclude`.
+Note for the thesis: the claim lists are the system's extracted claims. Missed statements can be noted in the
+`missing_claims` column; report this as a limitation of RQ1 (claim extraction errors are outside the comparison).
 
-**Analysis.**
+## 4.7 Analysis
 
-1. Discrimination: AUROC (bootstrap 95% CI) and Spearman ρ with the ordinal label for R, S, F, AR, the calibrated
-   composite C and an equal-weight mean; optional official RAGAS library scores as extra predictors.
-2. Is the composite better than its parts? Paired bootstrap ΔAUROC of C against each component.
-3. Which components contribute most? Logistic regression on standardised components (coefficients and odds
-   ratios with bootstrap CIs) and repeated stratified 5-fold cross-validated AUROC of the full model, each
-   component alone and the model without each component (drop-one contribution).
-4. Usefulness for abstention: Brier score, ECE and the accuracy–coverage curve of C.
+All in `harag/evaluation/analysis.py`, run by `python -m harag analyse`.
 
-C was fitted on the calibration split with judge labels, so its evaluation on test questions against
-independent human labels is out of sample.
+**RQ1** – claims of the initial responses of the 30 sampled queries (= baseline response records):
+precision, recall, F1 with positive class *hallucinated*; 2×2 confusion; 3-class table. Supplementary: 3-class
+agreement and the consistency of claims labelled twice (unrepaired responses appear in both pipelines).
 
-## Labelling workload and tools
+**RQ2** – RAGAS F and AR means for both pipelines (all 60 main queries and the 30 annotated); the HA scores are
+the ones used for C. HR = N_h / N × 100 (human: ≥ 1 unsupported or contradicted claim), HR reduction =
+HR_B − HR_H in percentage points, AC = K_c / K_t × 100 (pooled information points). Also by query type.
 
-Expected size with real models: roughly 200–300 claims (RQ1) and 120–160 answers (RQ3). Both can be labelled
-in the app's **Annotate** tab (one item at a time; each annotator's labels are saved to their own CSV) or in a
-spreadsheet copy of the exported CSV.
+**RQ3** – AUROC of C against human correctness for the 30 HA final responses; reliability groups 0–0.33,
+>0.33–0.66, >0.66–1.00 with n, mean C and accuracy; leave-one-component-out ΔAUROC_i = AUROC_full − AUROC_(−i)
+with C_(−i) the equal-weight mean of the other three indicators (4 + 1 configurations). Bootstrap CI for AUROC and
+single-indicator AUROCs are reported as supplementary.
+
+**Secondary** – latency per pipeline and per stage, LLM calls and tokens per query, API cost 0, hardware
+(`run_meta.json`: OS, CPU, RAM, GPU, package versions). Baseline RAGAS scoring is evaluation work and not counted
+in baseline latency.
 
 ## Validity notes
 
-- Calibration and test questions are disjoint; human labels are blind to system scores.
-- All configurations share retrieval, prompts and models; LLM responses are cached, so reruns are identical.
-- The judge model differs from the generator to limit self-preference bias.
-- Unanswerable near-miss questions test whether the system abstains instead of hallucinating.
-- Faithfulness measures consistency with the retrieved passages, not whether the documentation is current.
-
-## Data-sheet subtasks and where the repository covers them
-
-| # | Subtask | Covered by |
-| --- | --- | --- |
-| 1 | Literature review of RAG, enterprise knowledge management and hallucination detection methods | Thesis text (not in this repository) |
-| 2 | Analysis of existing RAG architectures and confidence-scoring approaches | Thesis text (not in this repository) |
-| 3 | Design of a hallucination-aware RAG-based knowledge management system | [Architecture](PROJECT_DOCUMENTATION.md#architecture), this document |
-| 4 | Prototype with semantic retrieval and answer generation | `harag/documents.py`, `embeddings.py`, `vectorstore.py`, `reranker.py`, `pipeline.py` |
-| 5 | Context-grounded verification and LLM-as-a-judge evaluation | `harag/verifier.py`, `harag/evaluation/judge.py`, RQ1 study |
-| 6 | Confidence scoring from retrieval relevance, semantic similarity and RAGAS metrics | `harag/confidence.py`, `harag/evaluation/calibration.py`, RQ3 study |
-| 7 | Comparison of baseline and hallucination-aware RAG | Configurations A–D, RQ2 report |
-| 8 | Evaluation with faithfulness, answer relevance and hallucination reduction | `harag/evaluation/metrics.py`, `report.py`, RQ1–RQ3 reports |
-| 9 | Analysis of results and recommendations for enterprise KM systems | Uses the three reports |
+- **Self-evaluation bias**: the same model generates, verifies, repairs and evaluates (RAGAS). RQ1 and the human
+  measures of RQ2/RQ3 do not depend on it; discuss it for the RAGAS results.
+- **Shared initial answer**: differences between the pipelines come only from verification and repair.
+- **Small annotated sample** (30 queries): report counts with every percentage; AUROC CI is wide.
+- **Reproducibility**: temperature 0, fixed seed, response cache, fingerprinted runs (a changed setting starts a
+  new run instead of mixing records).
+- **Out of scope**: other KBs, embeddings, vector DBs, LLMs, repair strategies; fine-tuning; sparse/hybrid
+  retrieval; reranking; abstention gate; weight optimisation; multimodal, agentic or graph RAG; business impact.

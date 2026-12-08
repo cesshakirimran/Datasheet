@@ -1,4 +1,6 @@
-"""Builds data/eval/questions.jsonl for the GitHub Docs help-centre corpus.
+"""Builds questions_v1.jsonl (first version of the example question set) for the GitHub Docs corpus.
+
+queries.csv (the schema used by the thesis pipeline) is derived from it by to_queries_csv.py.
 
 Every answerable question has:
   - a reference answer written from the official documentation,
@@ -8,7 +10,7 @@ Unanswerable questions ask about things the corpus does not contain. Most are ne
 (the corpus has closely related information), which is where RAG systems hallucinate most.
 
 Split: within each question type, every third question goes to "calib" (fitting the confidence
-score) and the rest to "test" (final comparison). Run:  python data/eval/make_questions.py
+score) and the rest to "test" (final comparison). Run:  python examples/github_docs/make_questions.py
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ import re
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-CORPUS = HERE.parent / "corpus"
+CORPUS = HERE / "corpus"
 
 A, M, U = "answerable", "multi_doc", "unanswerable"
 
@@ -550,7 +552,7 @@ def main() -> None:
     problems = validate()
     if problems:
         raise SystemExit("Validation failed:\n" + "\n".join(problems))
-    out = HERE / "questions.jsonl"
+    out = HERE / "questions_v1.jsonl"
     counters: dict[str, int] = {}
     with out.open("w", encoding="utf-8") as f:
         for i, (q, ref, evidence, docs, qtype, topic) in enumerate(QUESTIONS, start=1):

@@ -12,8 +12,8 @@ Usage (needs a checkout of github/docs; a sparse checkout of content/ + data/ is
     python tools/build_github_docs_corpus.py ghdocs
 
 Outputs:
-    data/corpus/<article>.md      one file per article (title, intro, body)
-    data/corpus_sources.csv       article -> official URL, title, licence, source commit
+    examples/github_docs/corpus/<article>.md      one file per article (title, intro, body)
+    examples/github_docs/corpus_sources.csv       article -> official URL, title, licence, source commit
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parent
 TARGET = "fpt"  # GitHub.com Free, Pro and Team plans
 
 ARTICLES = [
@@ -259,7 +259,7 @@ def clean_markdown(text: str, title_of) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("docs", type=Path, help="path to a github/docs checkout")
-    ap.add_argument("--out", type=Path, default=ROOT / "data" / "corpus")
+    ap.add_argument("--out", type=Path, default=ROOT / "corpus")
     args = ap.parse_args()
 
     resolver = LiquidResolver(args.docs)

@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Full experiment with the real models in config.yaml (Ollama must be running).
+# Thesis workflow on macOS/Linux (Windows: scripts/run_experiment.ps1). Needs Ollama running with the model pulled.
+# Stops after the main run: annotate the workbook by hand, then run the last two commands.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python -m harag check
-python -m harag ingest
-python -m harag calibrate
-python -m harag evaluate          # RQ2 report: results/test/report.md
-python -m harag rq1-export        # RQ1: claims to label  -> results/rq1/claims_to_label.csv
-python -m harag rq3-export        # RQ3: answers to label -> results/rq3/answers_to_label.csv
-pip freeze > results/environment.txt
-command -v ollama >/dev/null && ollama list > results/ollama_models.txt || true
-echo "RQ2 report: results/test/report.md"
-echo "Now label results/rq1/claims_to_label.csv and results/rq3/answers_to_label.csv (or use the app's Annotate tab),"
-echo "then run: python -m harag rq1-eval <labels.csv>  and  python -m harag rq3-eval <labels.csv>"
+H="python -m harag"
+[ -f data/wos/articles.jsonl ] || $H fetch
+[ -f data/index/meta.json ] || $H ingest
+$H check
+$H queries-validate
+$H pilot
+echo "Read results/pilot/pilot_report.md before continuing. Press Enter to run the 60 main queries."
+read -r
+$H run
+$H annotation-export
+echo "Now annotate results/annotation/annotation_workbook.xlsx, then run:"
+echo "  $H annotation-import results/annotation/annotation_workbook.xlsx"
+echo "  $H analyse"
